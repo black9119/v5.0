@@ -56,6 +56,13 @@ class _BCallScreenState extends State<BCallScreen> {
     // B 端已去掉「免提」「耳返」按钮：免提只在 A 端操作；耳返常关避免外放啸叫。
     Globals.sidetoneEnabled = false;
     _zego.onSignalReceived = _onSignal;
+    // v5.0.5：原生侧变声链路运行期掉线（ONNX 报错自愈失败 / 热切音色失败）时立刻重画，
+    // 红字提示才会在通话中途出现，而不是等挂断后才在日志里看到。
+    _zego.onVoiceFallbackNotify = (String reason) {
+      if (!mounted) return;
+      setState(() {});
+      _showSnack(reason);
+    };
     await _zego.loginRoom('B_User');
     // 上次选过音色进页面就预热，接听那一刻直接是变声后的声音
     if (Globals.voiceModel.isNotEmpty) {

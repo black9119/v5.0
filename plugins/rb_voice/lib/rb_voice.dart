@@ -19,6 +19,12 @@ class RbVoice {
 
   void Function(Uint8List data)? onPcm;
 
+  /// v5.0.5：原生侧运行期掉线（ONNX 报错自愈失败、通话中热切音色失败）时回调。
+  /// 参数是给用户看的中文原因，B 端通话页据此出红字。
+  /// 之前这些失败只写进 voice.log，界面一声不响 —— 真机那通 12 分钟里
+  /// 后 8.6 分钟已经完全没变声，用户是靠"听着不对"猜出来的。
+  void Function(String reason)? onVoiceFallback;
+
   bool _hooked = false;
   Future<bool>? _warming;
 
@@ -89,6 +95,9 @@ class RbVoice {
       if (call.method == 'pcm') {
         final Uint8List? data = _asBytes(call.arguments);
         if (data != null) onPcm?.call(data);
+      } else if (call.method == 'voiceFallback') {
+        final Object? arg = call.arguments;
+        if (arg is String && arg.isNotEmpty) onVoiceFallback?.call(arg);
       }
       return null;
     });

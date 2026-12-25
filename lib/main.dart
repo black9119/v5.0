@@ -8,7 +8,7 @@ import 'dialer_screen.dart';
 import 'globals.dart';
 import 'package:rb_voice/rb_voice.dart';
 
-const String kBuildTag = 'v504+5';
+const String kBuildTag = 'v505+6';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();

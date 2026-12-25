@@ -90,6 +90,10 @@ class ZegoService {
   /// MeanVC2 模型加载失败：不再降级原声，由 B 端直接挂断本通。
   bool voiceModelLoadFailed = false;
 
+  /// v5.0.5：原生侧运行期掉线（ONNX 报错自愈失败 / 通话中热切音色失败）时，
+  /// 除了写进 voiceFallbackReason，还通知界面立刻重画（出红字）。
+  void Function(String reason)? onVoiceFallbackNotify;
+
   Future<void> init() async {
     if (_initialized) return;
     final ZegoEngineProfile profile = ZegoEngineProfile(
@@ -780,6 +784,14 @@ class ZegoService {
     }
     try {
       RbVoice.instance.onPcm = _onNativePcm;
+      // v5.0.5：原生变声链路运行期挂掉必须让界面知道。
+      // 真机日志（4.0.42）里 21:04:23 引擎失效后整通 8.6 分钟是原声，
+      // 界面没有红字、用户也不知道，最后只能凭听感判断"越打越差"。
+      RbVoice.instance.onVoiceFallback = (String reason) {
+        voiceFallbackReason = reason;
+        RbVoice.instance.logf('变声运行期掉线：$reason');
+        onVoiceFallbackNotify?.call(reason);
+      };
       // v20：先把采集源钉回系统麦克风，再让变声挂到 Zego 的采集回调上。
       // 上一通如果停在 Custom，这里不钉回来就没人往 SDK 送 PCM，等于哑掉。
       await ZegoExpressEngine.instance

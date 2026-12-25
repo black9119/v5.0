@@ -25,10 +25,16 @@
 #define RB_FRAME_OUT 960 // 20ms @48k，Zego 自定义采集的标准帧长
 #define RB_WORK_CHUNK 960
 /// MeanVC2 流式引擎自带约 230ms 算法缓冲，延迟线只再垫 60ms 抹平推理抖动（见 RB_MEANVC2_BASE_DELAY）。
-#define RB_MEANVC2_MAX_DELAY 11520
+/// v5.0.5：上限从 240ms 收到 140ms —— 真机日志里延迟线一旦被顶到 240ms 就再也回不来
+/// （15 秒无断流的条件在 RTF>1 时永远不成立），那 180ms 是纯亏的延迟。
+#define RB_MEANVC2_MAX_DELAY 6720
 /// v4.0.26：预缓冲基准从 40ms 提到 60ms，多垫 20ms 吸收 A12 纯 CPU 推理抖动，
 /// 减少偶发断流导致的咔咔声（端到端延迟 +20ms）。
 #define RB_MEANVC2_BASE_DELAY 2880
+/// 断流后重新预缓冲的额外余量：60ms（软余量 _zCushion）。
+/// 挡住"出声瞬间余量为 0 → 立刻再穿仓"的连环断流（5.0.4 真机日志里 3 秒断了 8 次）。
+/// 连续 3 秒无断流后按 3.3ms / 0.5s 平缓还回去，不是永久延迟。
+#define RB_MEANVC2_REPRIME_EXTRA 2880
 
 // ---------------- 落盘日志（闪退后还能捞回来） ----------------
 // 真机闪退时 syslog 常常来不及抓，所以同时写一份到沙盒
@@ -105,6 +111,8 @@ static void rb_log_footprint(NSString *tag) {
 - (void)vpioHandleCapture:(const float *)pcm frames:(UInt32)frames;
 - (void)vpioHandleRender:(float *)pcm frames:(UInt32)frames;
 - (void)vpioStopInternal;
+- (void)warmupEngine;
+- (void)notifyVoiceFallback:(NSString *)reason;
 @end
 
 static id rb_zego_engine(void);
@@ -213,7 +221,7 @@ static int rb_perm_int(void) {
   int _zDelayBase;       // 本路由下的目标延迟（自适应加长前的基准），降回来用
   int _zTrimPending;     // 延迟线回落后待从环形缓冲头部真实丢掉的样本数（否则只是改了变量，实际延迟不降）
   int _zOverflowDrops;   // 推理恢复后输出快于实时，环形缓冲积压超过延迟线目标而被丢掉的样本数（诊断）
-  double _zLastUnderrunAt; // 最近一次真断流的时刻（秒），15 秒无断流就回落
+  double _zLastUnderrunAt; // 最近一次真断流的时刻（秒），6 秒无断流就回落
   // v4.0.40/5.0.2：长通话遥测（每 3 秒一行，排查"越打越差"是热降频还是积压）
   double _teleLastAt;    // 上次遥测日志时刻
   double _teleCallStart; // 本通变声引擎开始时刻
@@ -231,6 +239,16 @@ static int rb_perm_int(void) {
   BOOL _zNeedEngineReset;
   /// 本通是否已经记录过 MeanVC2 运行期失效并降级原声直通，避免刷日志。
   BOOL _zLoggedMv2Fallback;
+  /// v5.0.5：本通自愈次数（ONNX 报错后 reset 成功的次数），遥测里带出来。
+  int _mv2HealCount;
+  /// v5.0.5：软余量（样本数）。断流后重新预缓冲时多攒 60ms 放在这里。
+  /// 原来是"攒够 _zDelay+n 立刻出声"，出声瞬间余量为 0，任何 10~20ms 抖动
+  /// 立刻再次穿仓 —— 真机日志里 3 秒内连报 8 次断流、延迟 60→240ms 就是这么来的。
+  /// 有这层余量，抖动先吃它、不穿仓；连续 3 秒没断流后每 0.5 秒只还 3.3ms，
+  /// 一路平缓退回目标延迟（一次丢太多会在接缝处"咔"一声）。
+  int _zCushion;
+  /// 上一次还余量的时刻
+  double _zCushionAt;
   /// 免提（扬声器）状态。会话看门狗纠正 category 时 setCategory 会隐式清掉
   /// output override（iOS 行为），纠正后按此状态重新切回扬声器，避免免提失效。
   BOOL _speakerOn;
@@ -250,6 +268,9 @@ static int rb_perm_int(void) {
   float _vpioSnapGain;        // 实时线程快照，给 _engineQueue 打日志用
   CFTimeInterval _vpioLastStatsAt;
   volatile BOOL _vpioStatsDue;
+  /// v5.0.5：渲染断流平滑用（上一帧最后一个输出样本 / 上一帧是否整帧静音）
+  float _vpioLastOut;
+  BOOL _vpioWasSilent;
 }
 
 + (void)registerWithRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
@@ -502,6 +523,8 @@ static int rb_perm_int(void) {
       st->_vpioCapCallbacks = 0;
       st->_vpioRenCallbacks = 0;
       st->_vpioRenZero = 0;
+      st->_vpioLastOut = 0.0f;
+      st->_vpioWasSilent = NO;
       st->_vpioCapBytes = 0;
       st->_running = YES; // 让会话看门狗维持 PlayAndRecord
       [st startSessionWatch];
@@ -671,6 +694,7 @@ static int rb_perm_int(void) {
       NSString *target = preVoice ? [preVoice copy] : _voice;
       dispatch_async(_workQueue, ^{
         [self switchVoice:target];
+        [self warmupEngine];
         int ready = self->_mv2Ready ? 1 : 0;
         rb_flog(@"prewarm：inline 模型就绪=%d 音色=%@", ready,
                 self->_voice.length ? self->_voice : @"-");
@@ -723,6 +747,9 @@ static int rb_perm_int(void) {
     if (!(_inline && _running && _mv2Ready && _mv2)) {
       rb_flog(@"通话中热切音色失败：引擎/模型未就绪（当前 %@，目标 %@）",
               _voice.length ? _voice : @"原声", v.length ? v : @"原声");
+      // v5.0.5：这种情况（真机日志里出现过 5 次）意味着这一通已经不是变声，
+      // 必须让 B 端看到红字，而不是只写进日志。
+      [self notifyVoiceFallback:@"音色切换失败：变声引擎未就绪，这一通是原声"];
       return NO;
     }
     if ([_voice isEqualToString:v]) return YES;
@@ -730,6 +757,7 @@ static int rb_perm_int(void) {
     NSString *dir = [self meanvc2ModelsDir];
     if (dir.length == 0) {
       rb_flog(@"通话中热切音色失败：模型目录找不到");
+      [self notifyVoiceFallback:@"音色切换失败：找不到音色模型文件，这一通是原声"];
       return NO;
     }
     NSString *oldVoice = [_voice copy] ?: @"";
@@ -1051,7 +1079,32 @@ static int rb_perm_int(void) {
     }
     pcm[i] = o;
   }
-  if (fetched && silent) _vpioRenZero++;
+  // v5.0.5：A 端渲染断流平滑（A 端听到的"咔"有一半出在这里）。
+  // Zego 的 fetchCustomAudioRenderPCMData 在缓冲空时给一整帧全零，
+  // 直接输出就是「有声 → 硬跳 0」，这个方波边沿每出现一次就是一声"咔"；
+  // 恢复时再从 0 硬跳到波形，又是一声"啪"。这里做 5ms 余弦出/入渐变。
+  const UInt32 fadeN = frames < 240 ? frames : 240; // 5ms @48k
+  if (fetched && silent) {
+    float tail = _vpioLastOut;
+    for (UInt32 i = 0; i < fadeN; i++) {
+      float a = 0.5f + 0.5f * cosf((float)M_PI * (float)(i + 1) / (float)fadeN);
+      pcm[i] = tail * a;
+    }
+    for (UInt32 i = fadeN; i < frames; i++) pcm[i] = 0.0f;
+    _vpioLastOut = 0.0f;
+    _vpioWasSilent = YES;
+    _vpioRenZero++;
+  } else {
+    if (_vpioWasSilent) {
+      // 从断流里回来：5ms 余弦淡入
+      for (UInt32 i = 0; i < fadeN; i++) {
+        float a = 0.5f - 0.5f * cosf((float)M_PI * (float)i / (float)fadeN);
+        pcm[i] *= a;
+      }
+    }
+    _vpioLastOut = pcm[frames - 1];
+    _vpioWasSilent = NO;
+  }
   [self vpioStatsTick];
 }
 
@@ -1386,6 +1439,10 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _loggedFirstBuf = NO;
   _zLoggedFirstOut = NO;
   _zPrimed = NO;
+  // v5.0.5：开机第一次预缓冲也带 60ms 余量（出声后逐档收回），
+  // 避免"刚出声就被 321ms 首块尖峰打穿"的那一串断流。
+  _zCushion = RB_MEANVC2_REPRIME_EXTRA;
+  _zCushionAt = 0;
   _zCallbacks = 0;
   _zLastSampleRate = 0;
   _zLastChannel = 0;
@@ -1544,6 +1601,9 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       _zRead = 0;
       _zCount = 0;
       _zPrimed = NO;
+      _zCushion = RB_MEANVC2_REPRIME_EXTRA;
+      _zCushionAt = 0;
+      _zTrimPending = 0;
       // 不在这里碰 _engLock：Zego 回调是实时线程，推理线程一持有 _engLock
       // 就是 100ms+，会把这次回调整个卡住。只立个标记，让推理线程在下一块
       // 之前复位重采样器和内部输出环（旧格式残留 ~80ms 数据不能放到新格式里）。
@@ -1632,8 +1692,10 @@ static id rb_zego_process_config(int sampleRate, int channel) {
                 _zDelay / 48.0);
       }
     } else if (_zLoggedFirstOut && _zDelay >= _zDelayBase + 960 &&
-               now - _zLastUnderrunAt > 15.0) {
-      // 连续 15 秒没断流：说明抖动已经过去了，把多垫的延迟一档一档收回来，
+               now - _zLastUnderrunAt > 6.0) {
+      // v5.0.5：15 秒 → 6 秒。RTF 只要偶尔冒一次 1.1，15 秒的窗口几乎永远等不到，
+      // 垫上去的 20ms 就一路跟到挂断（真机日志里 240ms 卡了 9 分钟）。6 秒足够证明抖动过去了。
+      // 连续 6 秒没断流：说明抖动已经过去了，把多垫的延迟一档一档收回来，
       // 否则一次预热导致的加长会整通跟着走，用户感知就是"一直在拖"。
       // v33：门槛从 base+1920（要垫两级才收）改成 base+960（垫一级就收）。
       // 原来垫了一级 20ms 的，永远达不到 base+40ms 的回落线，这一趟电话就白多 20ms，
@@ -1653,7 +1715,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
         pendingAfter = _zTrimPending;
       }
       _zLastUnderrunAt = now;
-      rb_flog(@"inline：15 秒无断流，延迟线收回到 %.0fms（待丢弃 %d 样本）",
+      rb_flog(@"inline：6 秒无断流，延迟线收回到 %.0fms（待丢弃 %d 样本）",
               _zDelay / 48.0, pendingAfter);
     }
   }
@@ -1833,11 +1895,12 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 - (int)popInlineOutput:(int16_t *)dst count:(int)n {
   int got = 0;
   @synchronized(self) {
-    // v4.0.13：只有「启动/断流后重新预缓冲」阶段要求攒够 _zDelay+n；
-    // 一旦开始出声，只要环里还有 n 个样本就直接取，允许消耗垫子吸收抖动。
-    // 旧逻辑每次都要求 _zCount >= _zDelay+n，缓冲永远降不到垫子以下，
-    // 推理稍有停顿就连着报断流，延迟线 80ms 一跳，80ms 内被顶到 240ms。
-    int need = _zPrimed ? n : (_zDelay + n);
+    // v5.0.5：重新预缓冲时多攒 _zCushion（60ms）。原来只要攒够 _zDelay+n
+    // 就出声，出声瞬间余量正好是 0 —— 真机日志（5.0.4 / iPhone XR）里 22:55:26.749
+    // 出声之后每 0.4 秒断一次，3 秒内把延迟线从 60ms 顶到 240ms，A 端听到的
+    // "咔咔"就是这一串 60ms 静音。多攒 60ms 之后，同样的抖动只是吃掉余量，
+    // 不会立刻穿仓；余量在连续 3 秒无断流后按 3.3ms/0.5s 平缓还回去（见下）。
+    int need = _zPrimed ? n : (_zDelay + n + _zCushion);
     if (_zRing && _zCount >= need) {
       // 延迟线回落：从环头真实丢掉延迟线收掉的样本，再用淡入接上（_zWasUnderrun 分支）。
       // 每次只丢一档 20ms（不要一口气丢多档，接缝跳变太大）；并且丢完后必须仍剩
@@ -1855,7 +1918,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       // 速度往外吐，环里积压会一路顶到 1 秒并永远留在那儿（延迟只增不减、越打越慢）。
       // 说出声后若环里比「延迟线 + 一帧」还多出至少一帧，就从头部丢一帧并淡入接上，
       // 让实际缓冲回到延迟线目标（与回落用同一套淡入，不会咔哒）。
-      if (_zPrimed && _zCount >= _zDelay + n + 960) {
+      if (_zPrimed && _zCount >= _zDelay + n + _zCushion + 960) {
         int drop = _zCount - (_zDelay + n);
         if (drop > 960) drop = 960;
         if (drop > 0) {
@@ -1876,13 +1939,14 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       _zRead = r;
       _zCount -= n;
       got = n;
-      // 从断流里恢复：头 6ms 从上一个样本淡入，避免波形硬接造成的"咔哒"。
+      // 从断流里恢复：头 12ms 用升余弦从上一个样本淡入，避免波形硬接造成的"咔哒"。
       // 断流多、恢复得多，一串咔哒听在耳朵里就是"电流声"。
+      // v5.0.5：6ms 线性 → 12ms 升余弦（线性淡入在两端仍有斜率突变，听感偏"啪"）。
       if (_zWasUnderrun) {
         _zWasUnderrun = NO;
-        int fade = n < 288 ? n : 288;
+        int fade = n < 576 ? n : 576;
         for (int i = 0; i < fade; i++) {
-          float a = (float)i / (float)fade;
+          float a = 0.5f - 0.5f * cosf((float)M_PI * (float)i / (float)fade);
           float v = _zPrevTail * (1.0f - a) + (float)dst[i] * a;
           if (v > 0.999f) v = 0.999f;
           if (v < -0.999f) v = -0.999f;
@@ -1891,29 +1955,51 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       }
       _zPrevTail = (float)dst[n - 1] / 32767.0f;
       _zPrimed = YES;
+      // v5.0.5：软余量平缓退还。
+      // 反例：原来（5.0.4 之前）出声瞬间余量就是 0；如果这里改成一次性丢 60ms，
+      // 接缝处又是一声"咔"。所以只在「连续 3 秒没断流」之后，每 0.5 秒还 3.3ms，
+      // 60ms 余量约 9 秒退完；只要中途再断一次流，余量会被重新补满、计时清零。
+      if (_zCushion > 0 && _zCount >= _zDelay + n + 320) {
+        double nowC = CFAbsoluteTimeGetCurrent();
+        if (_zCushionAt == 0) _zCushionAt = nowC;
+        BOOL quiet = (_zLastUnderrunAt == 0) || (nowC - _zLastUnderrunAt > 3.0);
+        if (quiet && nowC - _zCushionAt > 2.0) {
+          // 2 秒才动一次、一次 6.7ms：60ms 分 9 次还完（约 18 秒），
+          // 比"每 0.5 秒动一次"少 4 倍接缝，慢一点但更不容易听出来。
+          _zCushionAt = nowC;
+          _zRead = (_zRead + 320) % _zCap;
+          _zCount -= 320;
+          _zCushion -= 320;
+          if (_zCushion < 0) _zCushion = 0;
+          _zWasUnderrun = YES; // 用 12ms 升余弦淡入接上，不"咔"
+        }
+      }
       if (!_zLoggedFirstOut) {
         _zLoggedFirstOut = YES;
-        rb_flog(@"inline：开始出变声后的声音（恒定延迟 %.0fms）", _zDelay / 48.0);
+        rb_flog(@"inline：开始出变声后的声音（恒定延迟 %.0fms，软余量 %.0fms）",
+                _zDelay / 48.0, _zCushion / 48.0);
       }
     } else {
       _zUnderrun += n;
       // 关键：起通话头几十毫秒还没攒够预缓冲，是设计内预热，不计断流。
       // 真正在出声期间欠载才记一次事件，并且只记一次：进入重新预缓冲
-      // （_zPrimed=NO），等攒够新的 _zDelay+n 再继续，避免每 10ms 回调
-      // 重复计数、延迟线一次通话内被连加到 240ms。
+      // （_zPrimed=NO），等攒够新的 _zDelay + n + 余量 再继续，避免每 10ms 回调
+      // 重复计数、延迟线一次通话内被连加到上限。
       if (_zPrimed) {
         _zUnderrunEvents++;
         _zPrimed = NO;
+        _zCushion = RB_MEANVC2_REPRIME_EXTRA;
+        _zCushionAt = 0; // 余量刚补满：静默 3 秒后才重新开始还
       }
       _zWasUnderrun = YES;
     }
   }
   if (got == 0) {
     // 断流：不直接塞零（零和上一块的尾部接不上，每断一次就是一声"啪"），
-    // 改成从上一个样本线性衰减到 0。
+    // 改成从上一个样本用升余弦衰减到 0。
     float tail = _zPrevTail;
     for (int i = 0; i < n; i++) {
-      float a = 1.0f - (float)(i + 1) / (float)n;
+      float a = 0.5f + 0.5f * cosf((float)M_PI * (float)(i + 1) / (float)n);
       dst[i] = (int16_t)(tail * a * 32767.0f);
     }
     _zPrevTail = 0.0f;
@@ -2374,16 +2460,64 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 
 // ---------------- MeanVC2 工作线程 ----------------
 
+/// v5.0.5：变声链路运行期掉线的统一出口 —— 落盘 + 通知 Dart。
+/// Dart 侧收到后把 voiceFallbackReason 设成这句话，B 端通话页就会出红字，
+/// 不再出现"引擎 21:04 就挂了、用户 21:13 挂断都不知道"的情况。
+/// v5.0.5：接听前把整条 ONNX 链空跑一遍。
+/// 真机日志（5.0.4 / XR）里 `MeanVC2 路径 … 峰值=321.1ms` —— 首块的 321ms 尖峰
+/// 落在通话里，48ms 的垫子必然被打穿，紧接着就是 8 次连环断流（A 端听到的"咔咔"）。
+/// 这里在 prewarm（接听前 5 秒左右）用 480ms 静音把 content/DiT/vocoder 三段都跑热，
+/// 再 reset 流状态，正式通话从零开始，首块不再有冷启动尖峰。
+- (void)warmupEngine {
+  float in[RB_WORK_CHUNK];
+  memset(in, 0, sizeof(in));
+  float out[RB_WORK_CHUNK * 2];
+  CFTimeInterval t0 = CFAbsoluteTimeGetCurrent();
+  int total = 0;
+  [_engLock lock];
+  rb_meanvc2 *mv2 = _mv2;
+  if (mv2 && rb_meanvc2_is_ready(mv2)) {
+    // 24 × 20ms = 480ms：够 fbank 出满 19 帧窗、content 跑 3 次、DiT 出 2 块、vocoder 跑 2 次
+    for (int i = 0; i < 24; i++) {
+      total += rb_meanvc2_process(mv2, in, RB_WORK_CHUNK, out, RB_WORK_CHUNK * 2);
+    }
+    rb_meanvc2_reset(mv2); // 空跑出来的流状态不能带进正式通话
+    rb_meanvc2_sections(mv2, NULL, NULL, NULL, NULL, NULL, NULL, 1);
+    rb_meanvc2_reset_stats(mv2);
+  }
+  [_engLock unlock];
+  if (total > 0 || mv2) {
+    rb_flog(@"prewarm：引擎空跑 480ms 完成（耗时 %.0fms，产出 %d 样本 / 温暖后复位）",
+            (CFAbsoluteTimeGetCurrent() - t0) * 1000.0, total);
+  }
+}
+
+- (void)notifyVoiceFallback:(NSString *)reason {
+  if (reason.length == 0) return;
+  rb_flog(@"变声不可用：%@", reason);
+  FlutterMethodChannel *ch = _channel;
+  if (!ch) return;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [ch invokeMethod:@"voiceFallback" arguments:reason];
+  });
+}
+
 - (void)enqueueFloats:(const float *)src count:(int)frames {
   @synchronized(self) {
     // 积压上限 1 秒（48k）：原来 4 秒，推理万一跟不上（热降频）会攒 4 秒旧语音，
     // 恢复后一口气变声出来 = 对方听到 4 秒前的自己，且环被顶到 1 秒延迟下不来。
-    // 收到 1 秒：短暂抖动照常吸收，持续跟不上就尽早丢最旧的，牺牲少量丢字换延迟不失控。
-    const int maxPend = 48000;
+    // v5.0.5：1 秒 → 200ms。真机日志（4.0.42 那通 12 分钟）里 RTF 一到 1.15，
+    // 积压就常年顶在 48000（1 秒），B→A 端到端因此稳定多出 1 秒延迟，
+    // 而且每 3 秒还要丢 2 万个样本（丢一处就是一声咔）。收到 200ms 后延迟不再随时间涨。
+    const int maxPend = 9600;
     if (_pendN + frames > maxPend) {
       int drop = _pendN + frames - maxPend;
       if (drop > _pendN) drop = _pendN;
       if (drop > 0) {
+        // v5.0.5：一次只丢 160 个样本（3.3ms，正好一个 fbank hop，帧对齐不会乱）。
+        // 原来一次丢几十毫秒 —— 丢 20ms 语音是一个音节被剪，听感就是"咔"；
+        // 丢 3.3ms 只是一点毛刺，RTF 略大于 1 时从"卡顿"降到"略微涩"。
+        if (drop > 160) drop = 160;
         memmove(_pend, _pend + drop, (size_t)(_pendN - drop) * sizeof(float));
         _pendN -= drop;
         _pendDropped += drop;
@@ -2461,7 +2595,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     float out[RB_WORK_CHUNK * 2];
     int outN = 0;
     BOOL engineBad = NO;
-    char errBuf[256] = {0};
+    char errBuf[1024] = {0};
     CFTimeInterval t0 = CFAbsoluteTimeGetCurrent();
     // _workQueue 上跑推理，不阻塞 Zego 采集回调；_engLock 只和
     // "引擎复位/销毁/换音色"互斥，推理期间采集回调照常取延迟线。
@@ -2483,12 +2617,41 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     }
     [_engLock unlock];
     if (engineBad) {
-      // 不能把 _mv2Ready 留在 YES：那样后续每一帧都会喂给已 failed 的引擎，
-      // 输出恒为 0，对方听到整通静音。降级回 WSOLA/直通并明确落盘。
-      rb_flog(@"MeanVC2 推理失败，本通回退（不再使用引擎）：%.200s", errBuf);
+      // v5.0.5：先自愈，不要整通降级。
+      // 真机日志（4.0.42 那通 12 分钟）里 21:04:23 一次 Add 节点报错之后，
+      // 后面 8.6 分钟全是原声，用户只知道"越打越差"，而且之后 5 次热切音色
+      // 全部"引擎/模型未就绪"。rb_meanvc2_reset 只清流式状态（KV/cond/环/重采样器），
+      // 不销毁 ONNX 会话，几毫秒就能恢复到 ready —— 先救一次，救不回来才降级。
+      // 注意：原来这里只打 %.200s，真正的失败原因（shape 不匹配之类）被截掉了，
+      // 这版打全量，下一次真机日志就能定位 /Add_10 到底是哪一维对不上。
+      int healed = 0;
+      [_engLock lock];
+      if (mv2) {
+        rb_meanvc2_reset(mv2);
+        healed = rb_meanvc2_is_ready(mv2) ? 1 : 0;
+      }
+      [_engLock unlock];
+      rb_flog(@"MeanVC2 推理失败（自愈 reset 结果=%d）：%s", healed, errBuf);
+      if (healed) {
+        // 引擎流式状态已清空：延迟环里还剩的是复位前算出来的旧音频，接新音频会硬切，
+        // 所以重新预缓冲一次（带 60ms 余量），由 popInlineOutput 淡入接上。
+        @synchronized(self) {
+          _zPrimed = NO;
+          _zCushion = RB_MEANVC2_REPRIME_EXTRA;
+          _zCushionAt = 0;
+          _zTrimPending = 0;
+          _mv2HealCount++;
+        }
+        continue;
+      }
+      // 真的救不回来：不能把 _mv2Ready 留在 YES（那样每一帧都会喂给 failed 引擎，
+      // 输出恒为 0，对方听到整通静音）。降级回原声直通，并明确通知 Dart 出红字。
+      rb_flog(@"MeanVC2 自愈失败，本通降级为原声直通（不再使用引擎）");
       @synchronized(self) {
         _mv2Ready = NO;
+        _zLoggedMv2Fallback = NO; // 让下一帧的降级日志照常落盘
       }
+      [self notifyVoiceFallback:@"变声引擎运行期失效（ONNX 报错），本通已切原声"];
       break;
     }
     {
@@ -2531,9 +2694,23 @@ static id rb_zego_process_config(int sampleRate, int channel) {
         @synchronized(self) {
           ringMs = (int)(_zCount / 48);
         }
-        rb_flog(@"长通话遥测 热=%@ RTF=%.2f 单块=%.0fms 积压=%d 丢弃=%d 溢丢=%d 延迟=%.0fms(基准%.0fms) 环余量=%dms 断流=%d 已通话=%.1f分钟",
+        // v5.0.5：把 content/DiT/vocoder 三段的单次平均耗时一起打出来 ——
+        // 只加统计不砍代码，先看真机上到底是哪一段吃掉 20ms 预算，
+        // 下一版再按占比决定是给 content 开 2 线程、DiT 3→2 步、还是 vocoder 隔块跑。
+        double cMs = 0, dMs = 0, vMs = 0;
+        int cN = 0, dN = 0, vN = 0;
+        if (_mv2) {
+          [_engLock lock];
+          if (_mv2) rb_meanvc2_sections(_mv2, &cMs, &cN, &dMs, &dN, &vMs, &vN, 1);
+          [_engLock unlock];
+        }
+        rb_flog(@"长通话遥测 热=%@ RTF=%.2f 单块=%.0fms 积压=%d 丢弃=%d 溢丢=%d 延迟=%.0fms(基准%.0fms) 环余量=%dms 断流=%d 自愈=%d 已通话=%.1f分钟",
                 th, rtfT, avgT, _pendN, _pendDropped, _zOverflowDrops, _zDelay / 48.0, baseD / 48.0,
-                ringMs, _zUnderrunEvents, (nowT - _teleCallStart) / 60.0);
+                ringMs, _zUnderrunEvents, _mv2HealCount, (nowT - _teleCallStart) / 60.0);
+        rb_flog(@"分段耗时 content=%.1fms×%d dit=%.1fms×%d voc=%.1fms×%d（3 秒窗口）",
+                cN > 0 ? cMs / (double)cN : 0.0, cN,
+                dN > 0 ? dMs / (double)dN : 0.0, dN,
+                vN > 0 ? vMs / (double)vN : 0.0, vN);
         _teleMsSum = 0.0;
         _teleBlocks = 0;
       }

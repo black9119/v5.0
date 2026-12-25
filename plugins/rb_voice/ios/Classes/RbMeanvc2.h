@@ -69,6 +69,14 @@ int rb_meanvc2_set_speaker(rb_meanvc2 *ctx, const char *modelsDir, const char *v
 void rb_meanvc2_stats(rb_meanvc2 *ctx, double *avgMs, double *maxMs, int *blocks);
 void rb_meanvc2_reset_stats(rb_meanvc2 *ctx);
 
+/// v5.0.5：分段累计耗时（content / dit / vocoder 三段 ONNX Run 的累计毫秒与次数）。
+/// reset 传 1 时读完即清零，用来做"每 3 秒一段"的窗口统计。
+/// 判读：三段占比决定该砍哪一段（content 主导→降窗口/减 stride 频次；
+/// dit 主导→kSteps 3→2；vocoder 主导→隔块跑）。
+void rb_meanvc2_sections(rb_meanvc2 *ctx, double *contentMs, int *contentN,
+                         double *ditMs, int *ditN, double *vocMs, int *vocN,
+                         int reset);
+
 /// 最近一次错误描述（创建/推理失败时用于日志）
 const char *rb_meanvc2_last_error(rb_meanvc2 *ctx);
 

@@ -315,6 +315,15 @@ struct rb_meanvc2 {
   double maxCost = 0.0;
   int blocks = 0;
 
+  // v5.0.5：分段耗时（content / dit / vocoder 各自的 Run 用时），
+  // 用来定位"A12 上到底哪一段吃掉了预算"，再决定砍哪一段。
+  double secContentMs = 0.0;
+  double secDitMs = 0.0;
+  double secVocMs = 0.0;
+  int secContentN = 0;
+  int secDitN = 0;
+  int secVocN = 0;
+
   // scratch buffers to avoid per-call heap churn
   std::vector<float> condBuf;
   std::vector<float> xBuf, nxBuf;
@@ -329,6 +338,13 @@ static void setErr(rb_meanvc2 *c, const char *fmt, ...) {
   va_end(ap);
   c->lastErr[sizeof(c->lastErr) - 1] = 0;
   c->failed = 1;
+}
+
+// v5.0.5：单调毫秒时钟，用于分段计时（content / dit / vocoder）
+static inline double rb_now_ms(void) {
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
 }
 
 static void ortErr(rb_meanvc2 *c, OrtStatus *st, const char *where) {
@@ -587,8 +603,11 @@ static bool runContent(rb_meanvc2 *c) {
   {
     static const char *inNames[4] = {"fbank", "offset", "att_cache", "cnn_cache"};
     static const char *outNames[3] = {"bn", "att_cache_out", "cnn_cache_out"};
+    double _tSec = rb_now_ms();
     OrtStatus *st = c->ort->Run(c->sContent, nullptr, inNames, (const OrtValue *const *)in, 4,
                                 outNames, 3, out);
+    c->secContentMs += rb_now_ms() - _tSec;
+    c->secContentN++;
     if (st) {
       ortErr(c, st, "content.Run");
       goto done;
@@ -662,8 +681,11 @@ static bool runVocRun(rb_meanvc2 *c, int w0, int w1, int from, int to) {
   {
     static const char *inNames[1] = {"mel"};
     static const char *outNames[2] = {"real", "imag"};
+    double _tVoc = rb_now_ms();
     OrtStatus *st = c->ort->Run(c->sVoc, nullptr, inNames, (const OrtValue *const *)in, 1,
                                 outNames, 2, out);
+    c->secVocMs += rb_now_ms() - _tVoc;
+    c->secVocN++;
     if (st) {
       ortErr(c, st, "vocoder.Run");
       goto done;
@@ -848,8 +870,11 @@ static bool runDitChunk(rb_meanvc2 *c, int start, int end, int emitN) {
     {
       static const char *inNames[8] = {"x", "t", "r", "cond", "spk", "offset", "k_cache", "v_cache"};
       static const char *outNames[3] = {"u", "k_cache_out", "v_cache_out"};
+      double _tDit = rb_now_ms();
       OrtStatus *st = c->ort->Run(c->sDit, nullptr, inNames, (const OrtValue *const *)in, 8,
                                   outNames, 3, out);
+      c->secDitMs += rb_now_ms() - _tDit;
+      c->secDitN++;
       if (st) {
         ortErr(c, st, "dit.Run");
         goto done;
@@ -1177,6 +1202,34 @@ void rb_meanvc2_reset_stats(rb_meanvc2 *ctx) {
   ctx->costSum = 0.0;
   ctx->maxCost = 0.0;
   ctx->blocks = 0;
+}
+
+void rb_meanvc2_sections(rb_meanvc2 *ctx, double *contentMs, int *contentN,
+                         double *ditMs, int *ditN, double *vocMs, int *vocN,
+                         int reset) {
+  if (!ctx) {
+    if (contentMs) *contentMs = 0;
+    if (contentN) *contentN = 0;
+    if (ditMs) *ditMs = 0;
+    if (ditN) *ditN = 0;
+    if (vocMs) *vocMs = 0;
+    if (vocN) *vocN = 0;
+    return;
+  }
+  if (contentMs) *contentMs = ctx->secContentMs;
+  if (contentN) *contentN = ctx->secContentN;
+  if (ditMs) *ditMs = ctx->secDitMs;
+  if (ditN) *ditN = ctx->secDitN;
+  if (vocMs) *vocMs = ctx->secVocMs;
+  if (vocN) *vocN = ctx->secVocN;
+  if (reset) {
+    ctx->secContentMs = 0.0;
+    ctx->secDitMs = 0.0;
+    ctx->secVocMs = 0.0;
+    ctx->secContentN = 0;
+    ctx->secDitN = 0;
+    ctx->secVocN = 0;
+  }
 }
 
 const char *rb_meanvc2_last_error(rb_meanvc2 *ctx) {
