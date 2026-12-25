@@ -20,6 +20,17 @@
 
 static const UInt32 kRbVpioMaxFrames = 4096; // 96kHz 下单缓冲 42ms，足够
 
+@interface RbVpioEngine () {
+@public
+  AudioUnit _au;
+  BOOL _running;
+  double _sampleRate;
+  BOOL _speakerOn;
+  AudioBufferList *_capList;
+  float *_capBuf;
+}
+@end
+
 static OSStatus rb_vpio_render_cb(void *inRefCon,
                                   AudioUnitRenderActionFlags *ioActionFlags,
                                   const AudioTimeStamp *inTimeStamp,
@@ -61,17 +72,6 @@ static OSStatus rb_vpio_input_cb(void *inRefCon,
   if (cb) cb(self->_capBuf, n);
   return noErr;
 }
-
-@interface RbVpioEngine () {
-@public
-  AudioUnit _au;
-  BOOL _running;
-  double _sampleRate;
-  BOOL _speakerOn;
-  AudioBufferList *_capList;
-  float *_capBuf;
-}
-@end
 
 @implementation RbVpioEngine
 
@@ -212,7 +212,7 @@ static OSStatus rb_vpio_input_cb(void *inRefCon,
   AURenderCallbackStruct inputCb;
   inputCb.inputProc = rb_vpio_input_cb;
   inputCb.inputProcRefCon = (__bridge void *)self;
-  AudioUnitSetProperty(_au, kAudioUnitProperty_SetInputCallback, kAudioUnitScope_Global, 1,
+  AudioUnitSetProperty(_au, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 1,
                        &inputCb, sizeof(inputCb));
 
   // 7) 初始化 + 启动
