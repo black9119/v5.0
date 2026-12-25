@@ -52,6 +52,37 @@ class RbVoice {
     return f;
   }
 
+  /// v5.0：启动自建 VPIO（VoiceProcessingIO）全双工引擎。
+  /// 采集 PCM 由原生直接 sendCustomAudioCapturePCMData 送 ZEGO 上行，
+  /// 远端音频由原生 fetchCustomAudioRenderPCMData 填进 VPIO 输出总线。
+  Future<bool> vpioStart({double playGain = 1.0, bool agc = true}) async {
+    final int r = await _channel.invokeMethod<int>('vpioStart', <String, dynamic>{
+      'playGain': playGain,
+      'agc': agc,
+    }).then<int>((int? v) => v ?? 0, onError: (Object _) => 0);
+    return r == 1;
+  }
+
+  Future<void> vpioStop() {
+    return _channel.invokeMethod<void>('vpioStop').catchError((Object _) => null);
+  }
+
+  Future<void> vpioSetGain(double playGain) {
+    return _channel
+        .invokeMethod<void>('vpioSetGain', <String, dynamic>{'playGain': playGain})
+        .catchError((Object _) => null);
+  }
+
+  Future<bool> vpioInfo() async {
+    try {
+      final Map<dynamic, dynamic>? m =
+          await _channel.invokeMethod<Map<dynamic, dynamic>>('vpioInfo');
+      return m != null && m['running'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<void> _hook() async {
     if (_hooked) return;
     _hooked = true;

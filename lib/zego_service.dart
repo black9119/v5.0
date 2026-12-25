@@ -41,6 +41,9 @@ class ZegoService {
 
   /// v20：变声挂在 Zego 自身的采集回调上（本机不再自建音频 IO）
   bool _inlineCapture = false;
+
+  /// v5.0：A 端起自建 VPIO 全双工链路（系统 VoiceProcessingIO 采集/播放 + ZEGO 自定义音频 IO）。
+  bool _vpioCapture = false;
   int _nativeSampleRate = 48000;
   int _pcmCount = 0;
 
@@ -350,6 +353,20 @@ class ZegoService {
       await logoutRoom();
     }
     _userId = userId;
+    // v5.0：A 端启用 ZEGO 自定义音频 IO（采集与渲染都交给本机 VPIO 引擎）。
+    // enableCustomAudioIO 必须在 startPublishingStream / startPlayingStream 之前调用才生效，
+    // loginRoom 是两者之前最早确定身份的时机，放在这里。
+    if (userId == 'A_User') {
+      try {
+        await ZegoExpressEngine.instance.enableCustomAudioIO(
+          true,
+          ZegoCustomAudioConfig(ZegoAudioSourceType.Custom),
+        );
+        RbVoice.instance.logf('Zego: A 端已启用自定义音频 IO（VPIO 采集+渲染）');
+      } catch (e) {
+        RbVoice.instance.logf('Zego: enableCustomAudioIO 失败: $e');
+      }
+    }
     final ZegoUser user = ZegoUser.id(userId);
     final ZegoRoomConfig config = ZegoRoomConfig.defaultConfig();
     await ZegoExpressEngine.instance.loginRoom(
@@ -444,7 +461,20 @@ class ZegoService {
       _startLevelMonitor();
       // v19 自检：开了变声开关也先按住，前 N 秒走原声，到点再切（见下面的延时任务）
       final bool deferVoice = Globals.useNativeVoice && voiceDeferSeconds > 0;
-      if (Globals.useNativeVoice && !deferVoice) {
+      // v5.0：A 端一律走自建 VPIO 全双工引擎（系统 AEC/NS/AGC + ZEGO 自定义采集渲染），
+      // 不再依赖「变声开关」也不使用 Zego 自带麦克风；其余分支保持 4.0 逻辑给 B 端。
+      bool vpioStarted = false;
+      if (_userId == 'A_User') {
+        vpioStarted = await _startVpioCapture();
+        if (pubGen != _publishGen) {
+          RbVoice.instance.logf('Zego: 推流启动期间已挂断，放弃本通（清理 VPIO）');
+          if (_vpioCapture) await _stopNativeCapture();
+          return;
+        }
+      }
+      if (vpioStarted) {
+        // A 端 VPIO 已接管采集：此处不调用 Zego 自带麦克风相关接口
+      } else if (Globals.useNativeVoice && !deferVoice) {
         // 2.0：自定义采集。enableCustomAudioIO 必须在 startPublishingStream 之前
         await _startNativeCapture();
         if (pubGen != _publishGen) {
@@ -716,6 +746,18 @@ class ZegoService {
       osSupportsVoice = await RbVoice.instance.meanvcAvailable();
     } catch (_) {}
     if (!osSupportsVoice) {
+      // v5.0：A 端（iPhone 7 / iOS 12）先尝试自建 VPIO 全双工引擎：
+      // 采集+播放走系统 VoiceProcessingIO（硬件 AEC，参考信号=本机播放流），
+      // ZEGO 只负责编解码与传输，不再使用 ZEGO 自带麦克风和软件 AEC。
+      if (_userId == 'A_User') {
+        final bool vpioOk = await _startVpioCapture();
+        if (vpioOk) {
+          voiceFallbackReason = 'A 端原声（VPIO 系统回声消除）';
+          diagStage = '原声(VPIO)';
+          return;
+        }
+        RbVoice.instance.logf('VPIO 启动失败，回退 Zego 自带麦克风');
+      }
       // 不支持端侧变声的系统交回 Zego 自带麦克风 + Zego 会话管理。
       voiceFallbackReason = '本机系统不支持端侧变声（需要 iOS 18），这一通是原声';
       diagStage = '原声(引擎关)';
@@ -865,6 +907,40 @@ class ZegoService {
     }
   }
 
+  /// v5.0：启动 A 端自建 VPIO 全双工引擎。
+  /// 采集由原生 VPIO 直接 sendCustomAudioCapturePCMData 上行；播放由原生
+  /// fetchCustomAudioRenderPCMData 填进 VPIO 输出总线（同时作为 AEC 参考）。
+  Future<bool> _startVpioCapture() async {
+    try {
+      try {
+        await ZegoExpressEngine.instance.enableAudioCaptureDevice(false);
+      } catch (_) {}
+      try {
+        await ZegoExpressEngine.instance.muteMicrophone(false);
+      } catch (_) {}
+      // A 端一律原声：显式关干净 Zego 内置变声器
+      _voicePreset = null;
+      _voicePitch = null;
+      try {
+        await ZegoExpressEngine.instance
+            .setVoiceChangerPreset(ZegoVoiceChangerPreset.None);
+        await ZegoExpressEngine.instance
+            .setVoiceChangerParam(ZegoVoiceChangerParam(0.0));
+      } catch (_) {}
+      final double gain = Globals.speakerOn ? 1.5 : 1.0;
+      final bool ok = await RbVoice.instance.vpioStart(playGain: gain, agc: true);
+      RbVoice.instance.logf('VPIO 启动=${ok ? "成功" : "失败"} 播放增益=$gain 免提=${Globals.speakerOn}');
+      _vpioCapture = ok;
+      _customCapture = ok;
+      _inlineCapture = false;
+      return ok;
+    } catch (e) {
+      RbVoice.instance.logf('VPIO 启动异常: $e');
+      _vpioCapture = false;
+      return false;
+    }
+  }
+
   Future<void> _stopNativeCapture() async {
     // 这里原来有 if (!_customCapture) return。问题在于"启用过程中途失败"的情形：
     // 原生侧可能已经 _running=YES 并挂上了采集回调，而 Dart 侧 _customCapture
@@ -875,6 +951,14 @@ class ZegoService {
     _customCapture = false;
     final bool inline = _inlineCapture;
     _inlineCapture = false;
+    if (_vpioCapture) {
+      _vpioCapture = false;
+      try {
+        await RbVoice.instance.vpioStop();
+      } catch (e) {
+        debugPrint('[RbVoice] VPIO 停止失败: $e');
+      }
+    }
     try {
       await RbVoice.instance.stop();
       if (!inline) {
@@ -901,6 +985,15 @@ class ZegoService {
       ok = await RbVoice.instance.setSpeaker(on);
     } catch (e) {
       debugPrint('[RbVoice] setSpeaker 失败: $e');
+    }
+    if (_vpioCapture) {
+      // v5.0：VPIO 渲染增益（免提时把远端 B 的语音放大，仅作用于下行播放）
+      try {
+        await RbVoice.instance.vpioSetGain(on ? 1.5 : 1.0);
+        RbVoice.instance.logf('VPIO 播放增益=${on ? 1.5 : 1.0}（免提=${on ? "开" : "关"}）');
+      } catch (e) {
+        debugPrint('[RbVoice] vpioSetGain 失败: $e');
+      }
     }
     String route = '';
     try {

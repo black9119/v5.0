@@ -1,0 +1,277 @@
+//
+//  RbVpioEngine.m
+//  ios_voice_controller v5.0
+//
+//  自建 VPIO（VoiceProcessingIO）音频引擎实现。
+//  直接使用 AudioUnit API（kAudioUnitSubType_VoiceProcessingIO，iOS 7+，iOS 12 可用），
+//  不走 AVAudioEngine.setVoiceProcessingEnabled（那个 API 是 iOS 13+ 才开放的，iOS 12 调不到）。
+//
+//  一条 IO、全双工：
+//    - output bus(0) 的 render callback：由外部填入「本机要播放的远端语音」，
+//      这份 PCM 同时就是 VPIO 内部 AEC 的参考信号；
+//    - input bus(1) 的 input callback：AudioUnitRender 取回已过 AEC/NS/AGC 的麦克风 PCM，
+//      交给外部（送 ZEGO 自定义采集上行）。
+//
+
+#import "RbVpioEngine.h"
+
+#import <AVFoundation/AVFoundation.h>
+#import <os/log.h>
+
+static const UInt32 kRbVpioMaxFrames = 4096; // 96kHz 下单缓冲 42ms，足够
+
+static OSStatus rb_vpio_render_cb(void *inRefCon,
+                                  AudioUnitRenderActionFlags *ioActionFlags,
+                                  const AudioTimeStamp *inTimeStamp,
+                                  UInt32 inBusNumber,
+                                  UInt32 inNumberFrames,
+                                  AudioBufferList *ioData) {
+  RbVpioEngine *self = (__bridge RbVpioEngine *)inRefCon;
+  if (!ioData || ioData->mNumberBuffers < 1) return noErr;
+  AudioBuffer *ab = &ioData->mBuffers[0];
+  float *out = (float *)ab->mData;
+  if (!out) return noErr;
+  UInt32 n = inNumberFrames;
+  if (n * sizeof(float) > ab->mDataByteSize) {
+    n = ab->mDataByteSize / (UInt32)sizeof(float);
+  }
+  memset(out, 0, n * sizeof(float));
+  RbVpioRenderBlock rb = self.renderBlock;
+  if (rb) rb(out, n);
+  return noErr;
+}
+
+static OSStatus rb_vpio_input_cb(void *inRefCon,
+                                 AudioUnitRenderActionFlags *ioActionFlags,
+                                 const AudioTimeStamp *inTimeStamp,
+                                 UInt32 inBusNumber,
+                                 UInt32 inNumberFrames,
+                                 AudioBufferList *ioData) {
+  RbVpioEngine *self = (__bridge RbVpioEngine *)inRefCon;
+  if (!self->_capList || !self->_capBuf) return noErr;
+  UInt32 n = inNumberFrames;
+  if (n > kRbVpioMaxFrames) n = kRbVpioMaxFrames; // 理论上不会发生（已设 MaxFramesPerSlice）
+
+  // 输入总线（bus 1）的格式是 48k 单声道 float32，一次只一个 buffer
+  self->_capList->mBuffers[0].mDataByteSize = n * (UInt32)sizeof(float);
+  self->_capList->mBuffers[0].mData = self->_capBuf;
+  OSStatus st = AudioUnitRender(self->_au, ioActionFlags, inTimeStamp, 1, n, self->_capList);
+  if (st != noErr) return st;
+  RbVpioCaptureBlock cb = self.captureBlock;
+  if (cb) cb(self->_capBuf, n);
+  return noErr;
+}
+
+@interface RbVpioEngine () {
+@public
+  AudioUnit _au;
+  BOOL _running;
+  double _sampleRate;
+  BOOL _speakerOn;
+  AudioBufferList *_capList;
+  float *_capBuf;
+}
+@end
+
+@implementation RbVpioEngine
+
+- (instancetype)init {
+  self = [super init];
+  if (self) {
+    _sampleRate = 48000.0;
+    _capBuf = (float *)calloc(kRbVpioMaxFrames, sizeof(float));
+    _capList = (AudioBufferList *)calloc(1, sizeof(AudioBufferList) + sizeof(AudioBuffer));
+    if (_capList) {
+      _capList->mNumberBuffers = 1;
+      _capList->mBuffers[0].mNumberChannels = 1;
+      _capList->mBuffers[0].mDataByteSize = kRbVpioMaxFrames * (UInt32)sizeof(float);
+      _capList->mBuffers[0].mData = _capBuf;
+    }
+  }
+  return self;
+}
+
+- (void)dealloc {
+  [self stop];
+  if (_capList) {
+    free(_capList);
+    _capList = NULL;
+  }
+  if (_capBuf) {
+    free(_capBuf);
+    _capBuf = NULL;
+  }
+}
+
+- (BOOL)running {
+  return _running;
+}
+
+- (double)sampleRate {
+  return _sampleRate;
+}
+
+- (BOOL)start:(NSError **)error {
+  if (_running) return YES;
+  if (!_capList || !_capBuf) {
+    if (error) {
+      *error = [NSError errorWithDomain:@"rb_vpio" code:-1
+                               userInfo:@{NSLocalizedDescriptionKey: @"缓冲分配失败"}];
+    }
+    return NO;
+  }
+
+  // 1) 音频会话：通话形态（PlayAndRecord + VoiceChat），VPIO 需要它
+  AVAudioSession *session = [AVAudioSession sharedInstance];
+  NSError *se = nil;
+  [session setCategory:AVAudioSessionCategoryPlayAndRecord
+                  mode:AVAudioSessionModeVoiceChat
+               options:AVAudioSessionCategoryOptionAllowBluetooth
+                 error:&se];
+  if (se) NSLog(@"[RbVpio] setCategory 失败: %@", se.localizedDescription);
+  [session setPreferredSampleRate:48000.0 error:nil];
+  [session setPreferredIOBufferDuration:0.01 error:nil];
+  [session setActive:YES error:&se];
+  if (se) {
+    NSLog(@"[RbVpio] setActive 失败: %@", se.localizedDescription);
+  }
+  if (_speakerOn) {
+    [session overrideOutputAudioPort:AVAudioSessionPortOverrideSpeaker error:nil];
+  }
+
+  // 2) 创建 VoiceProcessingIO 单元
+  AudioComponentDescription desc;
+  memset(&desc, 0, sizeof(desc));
+  desc.componentType = kAudioUnitType_Output;
+  desc.componentSubType = kAudioUnitSubType_VoiceProcessingIO;
+  desc.componentManufacturer = kAudioUnitManufacturer_Apple;
+  AudioComponent comp = AudioComponentFindNext(NULL, &desc);
+  if (!comp) {
+    if (error) {
+      *error = [NSError errorWithDomain:@"rb_vpio" code:-2
+                               userInfo:@{NSLocalizedDescriptionKey: @"找不到 VoiceProcessingIO 单元"}];
+    }
+    return NO;
+  }
+  OSStatus st = AudioComponentInstanceNew(comp, &_au);
+  if (st != noErr || !_au) {
+    if (error) {
+      *error = [NSError errorWithDomain:@"rb_vpio" code:(NSInteger)st
+                               userInfo:@{NSLocalizedDescriptionKey:
+                                              [NSString stringWithFormat:@"AudioComponentInstanceNew=%d", (int)st]}];
+    }
+    return NO;
+  }
+
+  // 3) 打开输入（bus 1）与输出（bus 0）
+  UInt32 one = 1;
+  AudioUnitSetProperty(_au, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1,
+                       &one, sizeof(one));
+  AudioUnitSetProperty(_au, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0,
+                       &one, sizeof(one));
+
+  // 4) 客户侧格式：48kHz 单声道 float32（VPIO 内部自动和硬件协商）
+  AudioStreamBasicDescription fmt;
+  memset(&fmt, 0, sizeof(fmt));
+  fmt.mSampleRate = _sampleRate;
+  fmt.mFormatID = kAudioFormatLinearPCM;
+  fmt.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+  fmt.mBitsPerChannel = 32;
+  fmt.mChannelsPerFrame = 1;
+  fmt.mFramesPerPacket = 1;
+  fmt.mBytesPerFrame = 4;
+  fmt.mBytesPerPacket = 4;
+  st = AudioUnitSetProperty(_au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0,
+                            &fmt, sizeof(fmt));
+  if (st != noErr) {
+    NSLog(@"[RbVpio] 设播放格式失败=%d", (int)st);
+  }
+  st = AudioUnitSetProperty(_au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1,
+                            &fmt, sizeof(fmt));
+  if (st != noErr) {
+    NSLog(@"[RbVpio] 设采集格式失败=%d", (int)st);
+  }
+
+  // 单次回调帧数上限，避免 >4096 帧越界
+  UInt32 maxFrames = kRbVpioMaxFrames;
+  AudioUnitSetProperty(_au, kAudioUnitProperty_MaximumFramesPerSlice,
+                       kAudioUnitScope_Global, 0, &maxFrames, sizeof(maxFrames));
+
+  // 5) 参数：默认开启 AEC/NS，AGC 走系统默认（与系统电话行为一致）
+  UInt32 enable = 1;
+  AudioUnitSetProperty(_au, kAUVoiceIOProperty_VoiceProcessingEnableAGC,
+                       kAudioUnitScope_Global, 0, &enable, sizeof(enable));
+
+  // 6) 回调
+  AURenderCallbackStruct renderCb;
+  renderCb.inputProc = rb_vpio_render_cb;
+  renderCb.inputProcRefCon = (__bridge void *)self;
+  AudioUnitSetProperty(_au, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0,
+                       &renderCb, sizeof(renderCb));
+
+  AURenderCallbackStruct inputCb;
+  inputCb.inputProc = rb_vpio_input_cb;
+  inputCb.inputProcRefCon = (__bridge void *)self;
+  AudioUnitSetProperty(_au, kAudioUnitProperty_SetInputCallback, kAudioUnitScope_Global, 1,
+                       &inputCb, sizeof(inputCb));
+
+  // 7) 初始化 + 启动
+  st = AudioUnitInitialize(_au);
+  if (st != noErr) {
+    if (error) {
+      *error = [NSError errorWithDomain:@"rb_vpio" code:(NSInteger)st
+                               userInfo:@{NSLocalizedDescriptionKey:
+                                              [NSString stringWithFormat:@"AudioUnitInitialize=%d", (int)st]}];
+    }
+    AudioComponentInstanceDispose(_au);
+    _au = NULL;
+    return NO;
+  }
+  st = AudioOutputUnitStart(_au);
+  if (st != noErr) {
+    if (error) {
+      *error = [NSError errorWithDomain:@"rb_vpio" code:(NSInteger)st
+                               userInfo:@{NSLocalizedDescriptionKey:
+                                              [NSString stringWithFormat:@"AudioOutputUnitStart=%d", (int)st]}];
+    }
+    AudioUnitUninitialize(_au);
+    AudioComponentInstanceDispose(_au);
+    _au = NULL;
+    return NO;
+  }
+  _running = YES;
+  NSLog(@"[RbVpio] VPIO 已启动 sr=%.0f sessionSR=%.0f", _sampleRate, session.sampleRate);
+  return YES;
+}
+
+- (void)stop {
+  if (!_au) {
+    _running = NO;
+    return;
+  }
+  AudioOutputUnitStop(_au);
+  AudioUnitUninitialize(_au);
+  AudioComponentInstanceDispose(_au);
+  _au = NULL;
+  _running = NO;
+  NSLog(@"[RbVpio] VPIO 已停止");
+}
+
+- (void)setSpeaker:(BOOL)on {
+  _speakerOn = on;
+  AVAudioSession *session = [AVAudioSession sharedInstance];
+  NSError *err = nil;
+  [session overrideOutputAudioPort:(on ? AVAudioSessionPortOverrideSpeaker
+                                       : AVAudioSessionPortOverrideNone)
+                             error:&err];
+  if (err) NSLog(@"[RbVpio] overrideOutputAudioPort(%d) 失败: %@", on, err.localizedDescription);
+}
+
+- (void)setAGCEnabled:(BOOL)enabled {
+  if (!_au) return;
+  UInt32 v = enabled ? 1 : 0;
+  AudioUnitSetProperty(_au, kAUVoiceIOProperty_VoiceProcessingEnableAGC,
+                       kAudioUnitScope_Global, 0, &v, sizeof(v));
+}
+
+@end

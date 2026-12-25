@@ -3,6 +3,7 @@
 #import "RbMeanvc2.h"
 #import "rb_wsola.h"
 #import "rb_ns.h"
+#import "RbVpioEngine.h"
 
 #import <AVFoundation/AVFoundation.h>
 #import <Flutter/Flutter.h>
@@ -101,7 +102,13 @@ static void rb_log_footprint(NSString *tag) {
 - (void)pushInlineOutput:(const float *)src count:(int)n;
 - (void)pushInlinePassthrough:(const float *)src count:(int)n;
 - (int)popInlineOutput:(int16_t *)dst count:(int)n;
+- (void)vpioHandleCapture:(const float *)pcm frames:(UInt32)frames;
+- (void)vpioHandleRender:(float *)pcm frames:(UInt32)frames;
+- (void)vpioStopInternal;
 @end
+
+static id rb_zego_engine(void);
+static id rb_vpio_zego_param(void);
 
 static int rb_perm_int(void) {
   AVAudioSessionRecordPermission p = [AVAudioSession sharedInstance].recordPermission;
@@ -220,6 +227,20 @@ static int rb_perm_int(void) {
   /// 免提（扬声器）状态。会话看门狗纠正 category 时 setCategory 会隐式清掉
   /// output override（iOS 行为），纠正后按此状态重新切回扬声器，避免免提失效。
   BOOL _speakerOn;
+
+  // ---- v5.0：A 端自建 VPIO 全双工链路（AudioUnit VoiceProcessingIO + ZEGO 自定义采集/渲染）----
+  RbVpioEngine *_vpio;
+  BOOL _vpioOn;
+  float _vpioPlayGain;        // 播放数字增益（远端 B 的语音），默认 1.0
+  int16_t *_vpioCap16;        // 采集转 int16 的临时缓冲（实时线程用，预分配）
+  int _vpioCap16Cap;
+  int16_t *_vpioRen16;        // 拉取远端 PCM 的临时缓冲（实时线程用，预分配）
+  int _vpioRen16Cap;
+  long _vpioCapCallbacks;
+  long _vpioRenCallbacks;
+  long _vpioCapBytes;         // 累计送给 ZEGO 的采集字节数（诊断）
+  long _vpioRenZero;          // 拉回全 0（没音频）的帧数（诊断）
+  CFTimeInterval _vpioLastStatsAt;
 }
 
 + (void)registerWithRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
@@ -233,6 +254,7 @@ static int rb_perm_int(void) {
   instance->_nsOn = 1;      // 默认开降噪
   instance->_nsLevel = 1;
   instance->_engLock = [[NSRecursiveLock alloc] init];
+  instance->_vpioPlayGain = 1.0f;
   // 推理必须跑在性能核：默认 QoS 的串行队列在 A12 上会被调度到能效核，
   // 真机日志里单块 24~35ms、峰值 330ms，RTF 直接 1.3~1.7。
   dispatch_queue_attr_t workAttr = dispatch_queue_attr_make_with_qos_class(
@@ -416,10 +438,85 @@ static int rb_perm_int(void) {
     AVAudioSessionPortOverride ov = on ? AVAudioSessionPortOverrideSpeaker
                                        : AVAudioSessionPortOverrideNone;
     [session overrideOutputAudioPort:ov error:&spErr];
+    if (_vpio) [_vpio setSpeaker:on]; // v5.0：VPIO 运行中同步扬声器路由
     _speakerOn = on; // 记住免提状态，会话看门狗纠正 category 后据此恢复
     rb_flog(@"免提=%@ 路由=%@ %@", on ? @"开(扬声器)" : @"关(听筒)",
             [self routeDescription], spErr ? spErr.localizedDescription : @"");
     result(@(spErr == nil));
+  } else if ([call.method isEqualToString:@"vpioStart"]) {
+    // v5.0：A 端起自建 VPIO（VoiceProcessingIO）全双工采集+播放。
+    // - 采集：VPIO input bus(1)（已过系统 AEC/NS/AGC）→ sendCustomAudioCapturePCMData 上行；
+    // - 播放：fetchCustomAudioRenderPCMData 拉 ZEGO 远端音频 → VPIO output bus(0)；
+    //   VPIO 的 AEC 参考信号就是这份播放 PCM，单 IO 全双工，彻底取代 ZEGO 软件 AEC。
+    float gain = 1.0f;
+    BOOL agc = YES;
+    if ([call.arguments isKindOfClass:[NSDictionary class]]) {
+      NSDictionary *a = (NSDictionary *)call.arguments;
+      if ([a[@"playGain"] isKindOfClass:[NSNumber class]]) gain = [a[@"playGain"] floatValue];
+      if ([a[@"agc"] isKindOfClass:[NSNumber class]]) agc = [a[@"agc"] boolValue];
+    }
+    if (gain < 0.2f) gain = 0.2f;
+    if (gain > 2.0f) gain = 2.0f;
+    __weak RbVoicePlugin *weakSelf = self;
+    dispatch_async(_engineQueue, ^{
+      RbVoicePlugin *st = weakSelf;
+      if (!st) { dispatch_async(dispatch_get_main_queue(), ^{ result(@(0)); }); return; }
+      if (st->_vpioOn && st->_vpio) {
+        st->_vpioPlayGain = gain;
+        [st->_vpio setAGCEnabled:agc];
+        dispatch_async(dispatch_get_main_queue(), ^{ result(@(1)); });
+        return;
+      }
+      st->_vpioPlayGain = gain;
+      RbVpioEngine *eng = [[RbVpioEngine alloc] init];
+      eng.captureBlock = ^(const float *pcm, UInt32 frames) {
+        RbVoicePlugin *s2 = weakSelf;
+        if (s2) [s2 vpioHandleCapture:pcm frames:frames];
+      };
+      eng.renderBlock = ^(float *pcm, UInt32 frames) {
+        RbVoicePlugin *s2 = weakSelf;
+        if (s2) [s2 vpioHandleRender:pcm frames:frames];
+      };
+      [eng setAGCEnabled:agc];
+      if (st->_speakerOn) [eng setSpeaker:YES];
+      NSError *e = nil;
+      BOOL ok = [eng start:&e];
+      if (!ok) {
+        rb_flog(@"vpioStart 失败：%@", e ? e.localizedDescription : @"unknown");
+        dispatch_async(dispatch_get_main_queue(), ^{ result(@(0)); });
+        return;
+      }
+      st->_vpio = eng;
+      st->_vpioOn = YES;
+      [eng setAGCEnabled:agc];
+      st->_running = YES; // 让会话看门狗维持 PlayAndRecord
+      [st startSessionWatch];
+      rb_flog(@"vpioStart ok 采样率=%.0f 增益=%.2f AGC=%d 路由=%@",
+              eng.sampleRate, gain, agc ? 1 : 0, [st routeDescription]);
+      dispatch_async(dispatch_get_main_queue(), ^{ result(@(1)); });
+    });
+  } else if ([call.method isEqualToString:@"vpioStop"]) {
+    __weak RbVoicePlugin *weakSelf = self;
+    dispatch_async(_engineQueue, ^{
+      RbVoicePlugin *st = weakSelf;
+      if (st) [st vpioStopInternal];
+      dispatch_async(dispatch_get_main_queue(), ^{ result(nil); });
+    });
+  } else if ([call.method isEqualToString:@"vpioSetGain"]) {
+    float g = 1.0f;
+    if ([call.arguments isKindOfClass:[NSDictionary class]]) {
+      NSNumber *v = ((NSDictionary *)call.arguments)[@"playGain"];
+      if ([v isKindOfClass:[NSNumber class]]) g = v.floatValue;
+    }
+    if (g < 0.2f) g = 0.2f;
+    if (g > 2.0f) g = 2.0f;
+    _vpioPlayGain = g;
+    rb_flog(@"vpio 播放增益=%.2f", g);
+    result(nil);
+  } else if ([call.method isEqualToString:@"vpioInfo"]) {
+    result(@{@"running": @(_vpioOn), @"sampleRate": @(_vpio ? _vpio.sampleRate : 0),
+             @"capCallbacks": @(_vpioCapCallbacks), @"renCallbacks": @(_vpioRenCallbacks),
+             @"renZero": @(_vpioRenZero)});
   } else if ([call.method isEqualToString:@"setGain"]) {
     // 真机上调音量用：不用重编，Dart 侧 RbVoice.setGain 直接生效。
     // 合法区间与 UI / Dart 持久化一致（0.6~2.4），超界忽略。
@@ -863,6 +960,118 @@ static int rb_perm_int(void) {
   rb_flog(@"换频后会话采样率 %.0f", session.sampleRate);
 }
 
+// ==================== v5.0：VPIO 采集/渲染回调处理 ====================
+
+/// 采集：VPIO 已做完 AEC/NS/AGC 的 float32 PCM → int16 PCM → ZEGO 自定义采集上行。
+/// 跑在 VPIO 实时线程，只做拷贝和一次 objc_msgSend，不阻塞、不等待。
+- (void)vpioHandleCapture:(const float *)pcm frames:(UInt32)frames {
+  if (!_vpioOn || frames == 0) return;
+  id engine = rb_zego_engine();
+  if (!engine) return;
+  if ((int)frames > _vpioCap16Cap) {
+    int16_t *p = (int16_t *)realloc(_vpioCap16, (size_t)frames * sizeof(int16_t));
+    if (!p) return;
+    _vpioCap16 = p;
+    _vpioCap16Cap = (int)frames;
+  }
+  for (UInt32 i = 0; i < frames; i++) {
+    float v = pcm[i];
+    if (v > 0.999f) v = 0.999f;
+    if (v < -0.999f) v = -0.999f;
+    _vpioCap16[i] = (int16_t)(v * 32767.0f);
+  }
+  id param = rb_vpio_zego_param();
+  if (!param) return;
+  SEL sel3 = sel_registerName("sendCustomAudioCapturePCMData:dataLength:param:");
+  SEL sel4 = sel_registerName("sendCustomAudioCapturePCMData:dataLength:param:channel:");
+  int len = (int)(frames * sizeof(int16_t));
+  if ([engine respondsToSelector:sel4]) {
+    ((void (*)(id, SEL, unsigned char *, int, id, int))objc_msgSend)(
+        engine, sel4, (unsigned char *)_vpioCap16, len, param, 0);
+  } else if ([engine respondsToSelector:sel3]) {
+    ((void (*)(id, SEL, unsigned char *, int, id))objc_msgSend)(
+        engine, sel3, (unsigned char *)_vpioCap16, len, param);
+  } else {
+    return;
+  }
+  _vpioCapCallbacks++;
+  _vpioCapBytes += len;
+  [self vpioStatsTick];
+}
+
+/// 渲染：从 ZEGO 拉远端（B 端）语音 PCM 填进 VPIO 输出总线，按数字增益放大并软限幅。
+/// 这份 PCM 同时就是 VPIO 内部 AEC 的参考信号。跑在实时线程。
+- (void)vpioHandleRender:(float *)pcm frames:(UInt32)frames {
+  if (!_vpioOn || !pcm || frames == 0) return;
+  if ((int)frames > _vpioRen16Cap) {
+    int16_t *p = (int16_t *)realloc(_vpioRen16, (size_t)frames * sizeof(int16_t));
+    if (!p) return;
+    _vpioRen16 = p;
+    _vpioRen16Cap = (int)frames;
+    memset(_vpioRen16, 0, (size_t)frames * sizeof(int16_t));
+  }
+  memset(_vpioRen16, 0, (size_t)frames * sizeof(int16_t));
+  id engine = rb_zego_engine();
+  id param = rb_vpio_zego_param();
+  int len = (int)(frames * sizeof(int16_t));
+  BOOL fetched = NO;
+  if (engine && param) {
+    SEL sel = sel_registerName("fetchCustomAudioRenderPCMData:dataLength:param:");
+    if ([engine respondsToSelector:sel]) {
+      ((void (*)(id, SEL, unsigned char *, int, id))objc_msgSend)(
+          engine, sel, (unsigned char *)_vpioRen16, len, param);
+      fetched = YES;
+    }
+  }
+  _vpioRenCallbacks++;
+  BOOL silent = YES;
+  for (UInt32 i = 0; i < frames; i++) {
+    float v = (float)_vpioRen16[i] / 32768.0f;
+    if (v != 0.0f) silent = NO;
+    float o = v * _vpioPlayGain;
+    if (o > 0.98f) o = 0.98f;
+    if (o < -0.98f) o = -0.98f;
+    pcm[i] = o;
+  }
+  if (fetched && silent) _vpioRenZero++;
+  [self vpioStatsTick];
+}
+
+/// 每 3 秒打一行 VPIO 链路健康日志（从实时线程调用，仅做时间比较，开销可忽略）。
+- (void)vpioStatsTick {
+  CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+  if (_vpioLastStatsAt == 0) _vpioLastStatsAt = now;
+  if (now - _vpioLastStatsAt < 3.0) return;
+  _vpioLastStatsAt = now;
+  rb_flog(@"VPIO 健康 采集回调=%ld 帧 渲染回调=%ld 帧 渲染静音=%ld 增益=%.2f",
+          _vpioCapCallbacks, _vpioRenCallbacks, _vpioRenZero, _vpioPlayGain);
+}
+
+- (void)vpioStopInternal {
+  if (_vpio) {
+    [_vpio stop];
+    _vpio = nil;
+  }
+  _vpioOn = NO;
+  if (_vpioCap16) {
+    free(_vpioCap16);
+    _vpioCap16 = NULL;
+    _vpioCap16Cap = 0;
+  }
+  if (_vpioRen16) {
+    free(_vpioRen16);
+    _vpioRen16 = NULL;
+    _vpioRen16Cap = 0;
+  }
+  if (_sessionWatch) {
+    dispatch_source_cancel(_sessionWatch);
+    _sessionWatch = nil;
+  }
+  if (!_engine) _running = NO;
+  rb_flog(@"vpioStop 完成 采集回调=%ld 渲染回调=%ld 渲染静音=%ld",
+          _vpioCapCallbacks, _vpioRenCallbacks, _vpioRenZero);
+}
+
 - (NSString *)routeDescription {
   AVAudioSessionRouteDescription *rd = [AVAudioSession sharedInstance].currentRoute;
   NSMutableArray *outs = [NSMutableArray array];
@@ -1004,6 +1213,27 @@ static id rb_zego_engine(void) {
   SEL sel = sel_registerName("sharedEngine");
   if (![cls respondsToSelector:sel]) return nil;
   return ((id (*)(id, SEL))objc_msgSend)(cls, sel);
+}
+
+/// ZEGO 自定义音频帧参数：48kHz 单声道 int16（与 Dart 侧 ZegoAudioFrameParam 一致）
+static id rb_vpio_zego_param(void) {
+  static id cached = nil;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    Class cls = NSClassFromString(@"ZegoAudioFrameParam");
+    if (!cls) return;
+    id obj = ((id (*)(id, SEL))objc_msgSend)(cls, sel_registerName("new"));
+    if (!obj) return;
+    @try {
+      [obj setValue:@(48000) forKey:@"sampleRate"];
+      [obj setValue:@(1) forKey:@"channel"];
+    } @catch (NSException *e) {
+      rb_flog(@"vpio：ZegoAudioFrameParam 字段写不进去（%@）", e.reason);
+      obj = nil;
+    }
+    cached = obj;
+  });
+  return cached;
 }
 
 static id rb_zego_process_config(int sampleRate, int channel) {
