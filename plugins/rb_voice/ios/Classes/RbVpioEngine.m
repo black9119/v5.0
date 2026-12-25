@@ -26,6 +26,7 @@ static const UInt32 kRbVpioMaxFrames = 4096; // 96kHz 下单缓冲 42ms，足够
   BOOL _running;
   double _sampleRate;
   BOOL _speakerOn;
+  BOOL _agcEnabled;
   AudioBufferList *_capList;
   float *_capBuf;
 }
@@ -79,6 +80,7 @@ static OSStatus rb_vpio_input_cb(void *inRefCon,
   self = [super init];
   if (self) {
     _sampleRate = 48000.0;
+    _agcEnabled = YES;
     _capBuf = (float *)calloc(kRbVpioMaxFrames, sizeof(float));
     _capList = (AudioBufferList *)calloc(1, sizeof(AudioBufferList) + sizeof(AudioBuffer));
     if (_capList) {
@@ -134,6 +136,12 @@ static OSStatus rb_vpio_input_cb(void *inRefCon,
   [session setActive:YES error:&se];
   if (se) {
     NSLog(@"[RbVpio] setActive 失败: %@", se.localizedDescription);
+  }
+  // v5.0.1：客户侧格式必须跟会话实际采样率一致，否则 AudioUnitInitialize 失败
+  // 或变调（iPhone 7 多数情况 48k，但不能假设）。
+  double actualSr = session.sampleRate;
+  if (actualSr >= 8000.0 && actualSr <= 96000.0) {
+    _sampleRate = actualSr;
   }
   if (_speakerOn) {
     [session overrideOutputAudioPort:AVAudioSessionPortOverrideSpeaker error:nil];
@@ -197,8 +205,9 @@ static OSStatus rb_vpio_input_cb(void *inRefCon,
   AudioUnitSetProperty(_au, kAudioUnitProperty_MaximumFramesPerSlice,
                        kAudioUnitScope_Global, 0, &maxFrames, sizeof(maxFrames));
 
-  // 5) 参数：默认开启 AEC/NS，AGC 走系统默认（与系统电话行为一致）
-  UInt32 enable = 1;
+  // 5) 参数：AEC/NS 由 VPIO 默认开启，AGC 按调用方要求（初始化前设定最稳，
+  // 运行中改这个属性在旧系统上可能返回错误）。
+  UInt32 enable = _agcEnabled ? 1 : 0;
   AudioUnitSetProperty(_au, kAUVoiceIOProperty_VoiceProcessingEnableAGC,
                        kAudioUnitScope_Global, 0, &enable, sizeof(enable));
 
@@ -254,7 +263,12 @@ static OSStatus rb_vpio_input_cb(void *inRefCon,
   AudioComponentInstanceDispose(_au);
   _au = NULL;
   _running = NO;
-  NSLog(@"[RbVpio] VPIO 已停止");
+  // 挂断后交还音频会话，避免通话结束仍占着麦克风（状态栏红灯不灭）
+  NSError *se = nil;
+  [[AVAudioSession sharedInstance] setActive:NO
+                                 withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                                       error:&se];
+  NSLog(@"[RbVpio] VPIO 已停止 %@", se ? se.localizedDescription : @"");
 }
 
 - (void)setSpeaker:(BOOL)on {
@@ -268,10 +282,12 @@ static OSStatus rb_vpio_input_cb(void *inRefCon,
 }
 
 - (void)setAGCEnabled:(BOOL)enabled {
+  _agcEnabled = enabled;
   if (!_au) return;
   UInt32 v = enabled ? 1 : 0;
-  AudioUnitSetProperty(_au, kAUVoiceIOProperty_VoiceProcessingEnableAGC,
-                       kAudioUnitScope_Global, 0, &v, sizeof(v));
+  OSStatus st = AudioUnitSetProperty(_au, kAUVoiceIOProperty_VoiceProcessingEnableAGC,
+                                     kAudioUnitScope_Global, 0, &v, sizeof(v));
+  if (st != noErr) NSLog(@"[RbVpio] 运行中设置 AGC=%d 返回 %d（下次启动生效）", enabled ? 1 : 0, (int)st);
 }
 
 @end

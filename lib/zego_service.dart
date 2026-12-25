@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:rb_voice/rb_voice.dart';
@@ -153,7 +152,7 @@ class ZegoService {
       await engine.setAudioConfig(
         ZegoAudioConfig.preset(ZegoAudioConfigPreset.HighQuality),
       );
-      debugPrint('[Zego] 音频参数已调优（通话模式 + 3A + 128kbps）');
+      debugPrint('[Zego] 音频参数已调优（通话模式 + 系统AEC + ANS + 128kbps）');
     } catch (e) {
       debugPrint('[Zego] 音频参数设置失败: $e');
     }
@@ -363,6 +362,10 @@ class ZegoService {
           ZegoCustomAudioConfig(ZegoAudioSourceType.Custom),
         );
         RbVoice.instance.logf('Zego: A 端已启用自定义音频 IO（VPIO 采集+渲染）');
+        // 自定义 IO 下 Zego 不碰音频设备/系统 AEC，会话完全交给我们的 VPIO
+        await ZegoExpressEngine.instance
+            .setAudioDeviceMode(ZegoAudioDeviceMode.General);
+        RbVoice.instance.logf('Zego: A 端已设 General（系统回声消除交给自建 VPIO）');
       } catch (e) {
         RbVoice.instance.logf('Zego: enableCustomAudioIO 失败: $e');
       }
@@ -414,39 +417,17 @@ class ZegoService {
         RbVoice.instance.logf(
             'Zego: 通话路由=${Globals.speakerOn ? "免提(扬声器)" : "听筒"}（按界面按钮状态）');
       }
-      // 耳机（蓝牙/有线）场景回声本来就很小，AEC 再用 Aggressive 会连自己的字一起咬掉，
-      // 变声后听起来"缺字、发虚"；免提/手机贴脸才需要 Aggressive。
-      try {
-        final Map<String, dynamic> info = await RbVoice.instance.audioInfo();
-        final String r = (info['route'] ?? '').toString().toLowerCase();
-        final bool headset = bt ||
-            r.contains('headset') ||
-            r.contains('headphone') ||
-            r.contains('lineout');
+      // 5.0.1：软件 AEC 已整体关闭（enableAEC 不再调用），原按路由设
+      // setAECMode(Soft/Aggressive) 的两段调用删除。
+      // A 端回声消除由我们自己的 VPIO（VoiceProcessingIO）负责，Zego 自定义音频 IO
+      // 下不再让 Zego 切系统回声消除模式（loginRoom 已设 General）；B 端保持 Communication。
+      if (_userId == 'A_User') {
+        RbVoice.instance.logf('Zego: A 端自定义 IO + VPIO，跳过 Zego 的 AEC 模式设置');
+      } else {
         await ZegoExpressEngine.instance
-            .setAECMode(headset ? ZegoAECMode.Soft : ZegoAECMode.Aggressive);
-        RbVoice.instance.logf(
-            '回声消除=${headset ? "Soft(耳机)" : "Aggressive(手机/免提)"} 路由=$r');
-      } catch (_) {}
-      // 路由可能晚一两秒才定下来（蓝牙还在握手），补一次复核
-      Future<void>.delayed(const Duration(milliseconds: 2000), () async {
-        try {
-          final Map<String, dynamic> info2 =
-              await RbVoice.instance.audioInfo();
-          final String r2 = (info2['route'] ?? '').toString().toLowerCase();
-          final bool hs = r2.contains('bluetooth') ||
-              r2.contains('headset') ||
-              r2.contains('headphone') ||
-              r2.contains('lineout');
-          await ZegoExpressEngine.instance
-              .setAECMode(hs ? ZegoAECMode.Soft : ZegoAECMode.Aggressive);
-          RbVoice.instance.logf(
-              '回声消除复核=${hs ? "Soft(耳机)" : "Aggressive(手机/免提)"} 路由=$r2');
-        } catch (_) {}
-      });
-      await ZegoExpressEngine.instance
-          .setAudioDeviceMode(ZegoAudioDeviceMode.Communication);
-      RbVoice.instance.logf('Zego: 已设 Communication 模式');
+            .setAudioDeviceMode(ZegoAudioDeviceMode.Communication);
+        RbVoice.instance.logf('Zego: 已设 Communication 模式');
+      }
       try {
         final Map<String, dynamic> info = await RbVoice.instance.audioInfo();
         final bool muted = await ZegoExpressEngine.instance.isMicrophoneMuted();
@@ -913,11 +894,19 @@ class ZegoService {
   Future<bool> _startVpioCapture() async {
     try {
       try {
+        // 5.0.1：上一通挂断时 _stopNativeCapture 会把采集源切回 Microphone，
+        // 这里必须重新声明 Custom，否则第二通电话 ZEGO 不认我们送的 PCM（对方听不到）。
+        await ZegoExpressEngine.instance
+            .setAudioSource(ZegoAudioSourceType.Custom);
+      } catch (_) {}
+      try {
         await ZegoExpressEngine.instance.enableAudioCaptureDevice(false);
       } catch (_) {}
       try {
         await ZegoExpressEngine.instance.muteMicrophone(false);
-      } catch (_) {}
+      } catch (e) {
+        debugPrint('[Zego] muteMicrophone(false) 失败: $e');
+      }
       // A 端一律原声：显式关干净 Zego 内置变声器
       _voicePreset = null;
       _voicePitch = null;
@@ -961,7 +950,8 @@ class ZegoService {
     }
     try {
       await RbVoice.instance.stop();
-      if (!inline) {
+      // 5.0.1：A 端始终走自定义源（VPIO），切回 Microphone 会把下一通的 Custom 采集废掉
+      if (!inline && _userId != 'A_User') {
         await ZegoExpressEngine.instance
             .setAudioSource(ZegoAudioSourceType.Microphone);
       }

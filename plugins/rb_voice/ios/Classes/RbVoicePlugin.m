@@ -240,7 +240,9 @@ static int rb_perm_int(void) {
   long _vpioRenCallbacks;
   long _vpioCapBytes;         // 累计送给 ZEGO 的采集字节数（诊断）
   long _vpioRenZero;          // 拉回全 0（没音频）的帧数（诊断）
+  float _vpioSnapGain;        // 实时线程快照，给 _engineQueue 打日志用
   CFTimeInterval _vpioLastStatsAt;
+  volatile BOOL _vpioStatsDue;
 }
 
 + (void)registerWithRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
@@ -486,9 +488,14 @@ static int rb_perm_int(void) {
         dispatch_async(dispatch_get_main_queue(), ^{ result(@(0)); });
         return;
       }
+      rb_vpio_zego_set_rate(eng.sampleRate);
       st->_vpio = eng;
       st->_vpioOn = YES;
-      [eng setAGCEnabled:agc];
+      st->_vpioStatsDue = NO;
+      st->_vpioCapCallbacks = 0;
+      st->_vpioRenCallbacks = 0;
+      st->_vpioRenZero = 0;
+      st->_vpioCapBytes = 0;
       st->_running = YES; // 让会话看门狗维持 PlayAndRecord
       [st startSessionWatch];
       rb_flog(@"vpioStart ok 采样率=%.0f 增益=%.2f AGC=%d 路由=%@",
@@ -1029,8 +1036,12 @@ static int rb_perm_int(void) {
     float v = (float)_vpioRen16[i] / 32768.0f;
     if (v != 0.0f) silent = NO;
     float o = v * _vpioPlayGain;
-    if (o > 0.98f) o = 0.98f;
-    if (o < -0.98f) o = -0.98f;
+    // 软限幅（0.8 以下线性，以上 tanh 平滑压到 0.98），避免硬削波产生谐波喂回 AEC
+    float a = o < 0.0f ? -o : o;
+    if (a > 0.8f) {
+      float lim = 0.8f + 0.18f * tanhf((a - 0.8f) / 0.18f);
+      o = o < 0.0f ? -lim : lim;
+    }
     pcm[i] = o;
   }
   if (fetched && silent) _vpioRenZero++;
@@ -1039,12 +1050,18 @@ static int rb_perm_int(void) {
 
 /// 每 3 秒打一行 VPIO 链路健康日志（从实时线程调用，仅做时间比较，开销可忽略）。
 - (void)vpioStatsTick {
+  // 实时线程只置标志，真正的日志由 _engineQueue 上的会话看门狗（每秒一次）节流输出，
+  // 不能在音频线程里写文件（会导致周期性咔咔声）。
+  if (_vpioLastStatsAt == 0) {
+    _vpioLastStatsAt = CFAbsoluteTimeGetCurrent();
+    return;
+  }
   CFTimeInterval now = CFAbsoluteTimeGetCurrent();
-  if (_vpioLastStatsAt == 0) _vpioLastStatsAt = now;
-  if (now - _vpioLastStatsAt < 3.0) return;
-  _vpioLastStatsAt = now;
-  rb_flog(@"VPIO 健康 采集回调=%ld 帧 渲染回调=%ld 帧 渲染静音=%ld 增益=%.2f",
-          _vpioCapCallbacks, _vpioRenCallbacks, _vpioRenZero, _vpioPlayGain);
+  if (now - _vpioLastStatsAt >= 3.0) {
+    _vpioLastStatsAt = now;
+    _vpioSnapGain = _vpioPlayGain;
+    _vpioStatsDue = YES;
+  }
 }
 
 - (void)vpioStopInternal {
@@ -1140,6 +1157,12 @@ static int rb_perm_int(void) {
 
 - (void)checkSession {
   if (!_running) return;
+  if (_vpioStatsDue && _vpioOn) {
+    _vpioStatsDue = NO;
+    rb_flog(@"VPIO 健康 采集回调=%ld 帧 渲染回调=%ld 帧 渲染静音=%ld 增益=%.2f 采样率=%.0f",
+            _vpioCapCallbacks, _vpioRenCallbacks, _vpioRenZero, _vpioSnapGain,
+            _vpio ? _vpio.sampleRate : 0.0);
+  }
   AVAudioSession *session = [AVAudioSession sharedInstance];
   BOOL ok = [session.category isEqualToString:AVAudioSessionCategoryPlayAndRecord];
   if (!ok) {
@@ -1234,6 +1257,17 @@ static id rb_vpio_zego_param(void) {
     cached = obj;
   });
   return cached;
+}
+
+/// 让 ZEGO 的 PCM 帧参数采样率跟 VPIO 协商到的实际采样率一致（vpioStart 成功后调用，非实时线程）
+static void rb_vpio_zego_set_rate(double sr) {
+  id p = rb_vpio_zego_param();
+  if (!p || sr < 8000.0 || sr > 96000.0) return;
+  @try {
+    [p setValue:@((int)llround(sr)) forKey:@"sampleRate"];
+  } @catch (NSException *e) {
+    rb_flog(@"vpio：写 ZegoAudioFrameParam.sampleRate 失败（%@）", e.reason);
+  }
 }
 
 static id rb_zego_process_config(int sampleRate, int channel) {
