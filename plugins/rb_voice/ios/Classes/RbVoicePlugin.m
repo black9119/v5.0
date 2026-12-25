@@ -113,6 +113,7 @@ static void rb_log_footprint(NSString *tag) {
 - (void)vpioStopInternal;
 - (void)warmupEngine;
 - (void)notifyVoiceFallback:(NSString *)reason;
+- (void)autoRecoverIfNeeded;
 @end
 
 static id rb_zego_engine(void);
@@ -241,6 +242,13 @@ static int rb_perm_int(void) {
   BOOL _zLoggedMv2Fallback;
   /// v5.0.5：本通自愈次数（ONNX 报错后 reset 成功的次数），遥测里带出来。
   int _mv2HealCount;
+  /// v5.0.6：允许 switchVoice 在通话运行中做销毁+重载。
+  /// 只由 liveSwitchVoice 的慢路径（引擎已失效）临时打开。
+  BOOL _allowReloadWhileRunning;
+  /// v5.0.6：通话中引擎失效后的自动重建（退避 5/30/120s，最多 3 次）
+  int _autoRecoverTries;
+  double _autoRecoverNextAt;
+  BOOL _autoRecoverring;
   /// v5.0.5：软余量（样本数）。断流后重新预缓冲时多攒 60ms 放在这里。
   /// 原来是"攒够 _zDelay+n 立刻出声"，出声瞬间余量为 0，任何 10~20ms 抖动
   /// 立刻再次穿仓 —— 真机日志里 3 秒内连报 8 次断流、延迟 60→240ms 就是这么来的。
@@ -739,42 +747,82 @@ static int rb_perm_int(void) {
 
 // ---------------- 模型目录与音色切换 ----------------
 
-/// 通话中热切音色：只替换 256 维声纹并清空 DiT KV cache，不重建 ONNX 会话。
-/// 返回 YES 表示已生效；失败时保留当前音色，下一通会按新偏好重新装载。
+/// 通话中切音色。
+/// 正常情况（引擎健康）：只替换 256 维声纹 + 清空 DiT KV cache，不重建 ONNX 会话（<10ms）。
+/// v5.0.6：引擎在通话中失效过（ONNX 报错降级）时，改成完整重建一次。
+/// 原来这里要求 `_mv2Ready && _mv2`，引擎一挂就永远切不动 —— 4.0.42 那通日志里
+/// 用户在 21:11~21:12 连点 8 次全部"引擎/模型未就绪"，界面还照旧显示切好了。
 - (BOOL)liveSwitchVoice:(NSString *)voice {
   NSString *v = voice ?: @"";
+  BOOL needReload = NO;
   @synchronized(self) {
-    if (!(_inline && _running && _mv2Ready && _mv2)) {
-      rb_flog(@"通话中热切音色失败：引擎/模型未就绪（当前 %@，目标 %@）",
-              _voice.length ? _voice : @"原声", v.length ? v : @"原声");
-      // v5.0.5：这种情况（真机日志里出现过 5 次）意味着这一通已经不是变声，
-      // 必须让 B 端看到红字，而不是只写进日志。
-      [self notifyVoiceFallback:@"音色切换失败：变声引擎未就绪，这一通是原声"];
+    if (!(_inline && _running)) {
+      rb_flog(@"通话中切音色失败：不在通话中（inline=%d running=%d）", _inline ? 1 : 0,
+              _running ? 1 : 0);
       return NO;
     }
-    if ([_voice isEqualToString:v]) return YES;
-    if (![v hasPrefix:@"mv_"]) return NO;
-    NSString *dir = [self meanvc2ModelsDir];
-    if (dir.length == 0) {
-      rb_flog(@"通话中热切音色失败：模型目录找不到");
-      [self notifyVoiceFallback:@"音色切换失败：找不到音色模型文件，这一通是原声"];
+    if ([_voice isEqualToString:v] && _mv2Ready && _mv2) return YES;
+    if (![v hasPrefix:@"mv_"]) {
+      rb_flog(@"通话中切音色拒绝：只支持 MeanVC2 音色中间热切（收到 %@）",
+              v.length ? v : @"原声");
       return NO;
     }
-    NSString *oldVoice = [_voice copy] ?: @"";
-    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
-    // 锁序 self → _engLock；推理线程只持 _engLock，不持 self，不会死锁。
-    // 推理线程采集回调不拿 _engLock，所以最多只等当前一个 20~30ms 推理块。
-    [_engLock lock];
-    int rc = rb_meanvc2_set_speaker(_mv2, dir.UTF8String, v.UTF8String);
-    const char *err = _mv2 ? rb_meanvc2_last_error(_mv2) : "no model";
-    if (rc == 1) _voice = [v copy];
-    [_engLock unlock];
-    rb_flog(@"通话中热切音色 %@ → %@ 结果=%d 耗时=%.1fms err=%s",
-            oldVoice.length ? oldVoice : @"-", v, rc,
-            (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
-            err && err[0] ? err : "-");
-    return rc == 1;
+    needReload = !(_mv2Ready && _mv2);
   }
+  NSString *dir = [self meanvc2ModelsDir];
+  if (dir.length == 0) {
+    rb_flog(@"通话中热切音色失败：模型目录找不到");
+    [self notifyVoiceFallback:@"音色切换失败：找不到音色模型文件，这一通是原声"];
+    return NO;
+  }
+
+  if (!needReload) {
+    // 快路径：只换 1KB 声纹，清 DiT KV。spk 是 DiT 的输入，下一块（约 120~200ms）即生效。
+    BOOL done = NO;
+    @synchronized(self) {
+      if (_mv2Ready && _mv2) {
+        NSString *oldVoice = _voice.length ? _voice : @"原声";
+        CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+        // 锁序 self → _engLock；推理线程只持 _engLock，不持 self，不会死锁。
+        // 推理线程采集回调不拿 _engLock，所以最多只等当前一个 20~30ms 推理块。
+        [_engLock lock];
+        int rc = rb_meanvc2_set_speaker(_mv2, dir.UTF8String, v.UTF8String);
+        const char *err = _mv2 ? rb_meanvc2_last_error(_mv2) : "no model";
+        if (rc == 1) _voice = [v copy];
+        [_engLock unlock];
+        rb_flog(@"通话中热切音色 %@ → %@ 结果=%d 耗时=%.1fms err=%s",
+                oldVoice, v, rc, (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
+                err && err[0] ? err : "-");
+        done = (rc == 1);
+        if (!done) needReload = YES;
+      } else {
+        needReload = YES;
+      }
+    }
+    if (done) return YES;
+  }
+
+  // 慢路径：引擎未就绪（运行期 ONNX 报错降级 / 从未装载）。通话中也允许重建一次，
+  // 代价是 103MB 会话重编译 + 延迟线重新预缓冲，听感上约 0.3~1 秒静音，之后恢复正常变声。
+  rb_flog(@"通话中重建变声引擎 → %@（当前 %@，原因：引擎未就绪）", v,
+          _voice.length ? _voice : @"原声");
+  CFAbsoluteTime tR = CFAbsoluteTimeGetCurrent();
+  _allowReloadWhileRunning = YES;
+  [self switchVoice:v];
+  _allowReloadWhileRunning = NO;
+  BOOL ok = NO;
+  const char *lastErr = NULL;
+  @synchronized(self) {
+    ok = (_mv2Ready && _mv2 && [_voice isEqualToString:v]);
+    if (_mv2) lastErr = rb_meanvc2_last_error(_mv2);
+  }
+  rb_flog(@"通话中重建变声引擎 %@ → %@ 耗时=%.0fms err=%s",
+          ok ? @"成功" : @"失败", v, (CFAbsoluteTimeGetCurrent() - tR) * 1000.0,
+          (lastErr && lastErr[0]) ? lastErr : "-");
+  if (!ok) {
+    [self notifyVoiceFallback:@"音色切换失败：变声引擎重建失败，这一通是原声"];
+  }
+  return ok;
 }
 
 - (NSString *)modelsDir {
@@ -796,8 +844,10 @@ static int rb_perm_int(void) {
     // 同一个音色已经装载成功就直接复用，避免接听时又编译一遍 103MB 模型
     BOOL same = [_voice isEqualToString:v];
     if (v.length > 0 && same && (_mv2Ready && _mv2)) return;
-    // 通话运行中只允许"复用当前已就绪模型"，任何销毁/装载都会阻塞或打断音频
-    if (_running && _inline) {
+    // 通话运行中默认只允许"复用当前已就绪模型"，任何销毁/装载都会阻塞或打断音频。
+    // v5.0.6 唯一例外：_allowReloadWhileRunning —— 用户通话中点换音色而引擎已失效，
+    // 不重建就永远切不动（4.0.42 日志里连点 8 次全失败就是这么来的）。
+    if (_running && _inline && !_allowReloadWhileRunning) {
       rb_flog(@"switchVoice：通话中拒绝切换 %@ → %@，下一通生效",
               _voice.length ? _voice : @"原声", v.length ? v : @"原声");
       return;
@@ -830,6 +880,15 @@ static int rb_perm_int(void) {
     _mv2Primed = NO;
     if (oldMv2) rb_meanvc2_destroy(oldMv2);
     [_engLock unlock];
+    if (_running && _inline) {
+      // 通话中重建：把积压的旧音频丢掉，并让延迟线重新预缓冲（带软余量），
+      // 由 popInlineOutput 用升余弦淡入接上 —— 不会在恢复瞬间硬切出"咔"。
+      _pendN = 0;
+      _zPrimed = NO;
+      _zCushion = RB_MEANVC2_REPRIME_EXTRA;
+      _zCushionAt = 0;
+      _zTrimPending = 0;
+    }
     _voice = [v copy];
     if (_voice.length == 0) return;
     _pendDropped = 0;
@@ -1443,6 +1502,9 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   // 避免"刚出声就被 321ms 首块尖峰打穿"的那一串断流。
   _zCushion = RB_MEANVC2_REPRIME_EXTRA;
   _zCushionAt = 0;
+  _autoRecoverTries = 0;
+  _autoRecoverNextAt = 0;
+  _autoRecoverring = NO;
   _zCallbacks = 0;
   _zLastSampleRate = 0;
   _zLastChannel = 0;
@@ -2557,7 +2619,48 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   }
 }
 
+/// v5.0.6：通话中引擎失效后的自动重建（带退避）。
+/// 只在 _mv2Ready=NO 且正在 inline 通话、且本通有目标音色时才动作；
+/// 正常通话时每块只多一次 BOOL 判断。
+- (void)autoRecoverIfNeeded {
+  if (_mv2Ready && _mv2) return;
+  if (!(_running && _inline)) return;
+  if (_voice.length == 0) return; // 本通就是原声，不自动装模型
+  if (_autoRecoverring) return;
+  double now = CFAbsoluteTimeGetCurrent();
+  if (_autoRecoverNextAt == 0) {
+    _autoRecoverNextAt = now + 5.0; // 先给 5 秒缓冲：可能是格式切换/短时故障，别急着重装
+    return;
+  }
+  if (now < _autoRecoverNextAt) return;
+  if (_autoRecoverTries >= 3) return;
+  _autoRecoverring = YES;
+  _autoRecoverTries++;
+  static const double back[3] = {5.0, 30.0, 120.0};
+  int bi = _autoRecoverTries - 1;
+  if (bi > 2) bi = 2;
+  _autoRecoverNextAt = now + back[bi];
+  NSString *target = [_voice copy];
+  rb_flog(@"自动重建变声引擎（第 %d 次，目标 %@）", _autoRecoverTries, target);
+  CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+  _allowReloadWhileRunning = YES;
+  [self switchVoice:target];
+  _allowReloadWhileRunning = NO;
+  BOOL ok = (_mv2Ready && _mv2);
+  rb_flog(@"自动重建变声引擎 %@ 耗时=%.0fms", ok ? @"成功" : @"失败",
+          (CFAbsoluteTimeGetCurrent() - t0) * 1000.0);
+  if (ok) {
+    _autoRecoverTries = 0;
+    _autoRecoverNextAt = 0;
+  }
+  _autoRecoverring = NO;
+}
+
 - (void)drainEngine {
+  // v5.0.6：引擎在通话中失效（ONNX 报错降级）时自动重建，退避 5/30/120 秒，最多 3 次。
+  // 原来引擎一挂，这一通剩下全程都是原声，用户只能等下一通 —— 4.0.42 那通 12 分钟里
+  // 有 8.6 分钟处于这个状态。正常情况这里只是一次 BOOL 判断，开销可忽略。
+  [self autoRecoverIfNeeded];
   int guard = 0;
   while (guard++ < 600) {
     float in[RB_WORK_CHUNK];

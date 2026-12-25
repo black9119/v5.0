@@ -890,10 +890,14 @@ class ZegoService {
   /// 两个 MeanVC2 音色之间走声纹热切、本通立即生效；切回原声仍下一通生效。
   Future<bool> setVoiceModel(String id) async {
     await Globals.saveVoiceModel(id);
-    voiceFallbackReason = null;
-    if (!_customCapture || id.isEmpty) return false;
+    // v5.0.6：原声（id 为空）在通话中不支持热切（原生会拒绝），也不能顺手把
+    // 已验证过的掉线原因清掉 —— 原来这里无条件清，切失败后红字也跟着消失了。
+    if (id.isEmpty) return false;
+    if (!_customCapture) return false;
     try {
-      return await RbVoice.instance.setVoice(id);
+      final bool ok = await RbVoice.instance.setVoice(id);
+      if (ok) voiceFallbackReason = null;
+      return ok;
     } catch (e) {
       debugPrint('[RbVoice] 切换音色失败: $e');
       return false;

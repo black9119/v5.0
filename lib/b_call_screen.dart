@@ -456,10 +456,13 @@ class _BCallScreenState extends State<BCallScreen> {
     } else {
       final bool ok = await _zego.setVoiceModel(id);
       if (ok) {
-        timing = '（通话中已生效）';
+        // 声纹热切本身 <10ms，但 DiT 已经算好的那 120~200ms 音频还在管道里，
+        // 所以耳朵听到新音色要 1 秒以内。引擎如果是在这一通里失效过，
+        // 原生会走"完整重建"，出声要等 0.3~1 秒。
+        timing = '（通话中已生效，约 1 秒内听到）';
       } else {
         timing = id.isEmpty
-            ? '（本通保持当前音色，下一通生效）'
+            ? '（通话中不能关变声，本通保持当前音色，下一通生效）'
             : '（通话中未能切换，下一通生效）';
       }
     }
