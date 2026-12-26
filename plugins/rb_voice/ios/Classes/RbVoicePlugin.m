@@ -27,10 +27,24 @@
 /// MeanVC2 流式引擎自带约 230ms 算法缓冲，延迟线只再垫 60ms 抹平推理抖动（见 RB_MEANVC2_BASE_DELAY）。
 /// v5.0.5：上限从 240ms 收到 140ms —— 真机日志里延迟线一旦被顶到 240ms 就再也回不来
 /// （15 秒无断流的条件在 RTF>1 时永远不成立），那 180ms 是纯亏的延迟。
-#define RB_MEANVC2_MAX_DELAY 6720
+/// v5.0.10：140ms → 200ms。5.0.7 的 XR 真机日志（v507+8，24 秒通话）证明 140ms 上限是
+/// 断流和"咔咔"的直接来源：引擎按 120ms 一块突发产出、Zego 按 10ms 匀速消费，
+/// 环水位天然在 ±120ms 之间摆，140ms 目标只剩 20ms 环底余量，抖动一碰就穿仓；
+/// 断流想放宽延迟线又已顶到 140 上限，修剪和放宽在整通电话里来回拉锯
+/// （实测断流 45 次/24s ≈ 2 次/秒、溢丢 5700~7000 样本/秒 ≈ 6~7 帧/秒）。
+/// 200ms 后环底余量 80ms，扛得住一个完整突发块，断流趋近 0；代价端到端 +60ms。
+#define RB_MEANVC2_MAX_DELAY 10560
 /// v4.0.26：预缓冲基准从 40ms 提到 60ms，多垫 20ms 吸收 A12 纯 CPU 推理抖动，
 /// 减少偶发断流导致的咔咔声（端到端延迟 +20ms）。
-#define RB_MEANVC2_BASE_DELAY 2880
+/// v5.0.10：60ms → 160ms。原因：引擎按 120ms 一块「突发」产出，Zego 按 10ms 匀速取走，
+/// 环水位天然在 目标±120ms 之间摆。目标 60/140ms 时环底余量只有 0~20ms，任何抖动都穿仓；
+/// 160ms 目标给出 40~60ms 环底余量（一个完整突发块 + 一帧），断流从 2 次/秒降到接近 0。
+/// 这是"根治咔咔"的必要交换：端到端 +100ms，换来通话全程无静音洞、无丢帧接缝。
+/// 注意回落底线也是它（_zDelayBase = BASE_DELAY），所以不会 3 秒后又收回 60ms 再穿仓。
+#define RB_MEANVC2_BASE_DELAY 7680
+/// v5.0.10：引擎一块突发的样本数（120ms @48k）。修剪阈值必须把它算进正常水位，
+/// 否则每来一块就丢一帧——5.0.7 的 XR 日志实测 6~7 次淡入接缝/秒，就是"清晰频繁的咔咔"。
+#define RB_MEANVC2_BURST_SPAN 5760
 /// 断流后重新预缓冲的额外余量：60ms（软余量 _zCushion）。
 /// 挡住"出声瞬间余量为 0 → 立刻再穿仓"的连环断流（5.0.4 真机日志里 3 秒断了 8 次）。
 /// 连续 3 秒无断流后按 3.3ms / 0.5s 平缓还回去，不是永久延迟。
@@ -2010,11 +2024,20 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       }
       // 过载恢复后的积压排空：推理变慢时 _pend 会攒到上限，恢复后工作线程以快于实时的
       // 速度往外吐，环里积压会一路顶到 1 秒并永远留在那儿（延迟只增不减、越打越慢）。
-      // 说出声后若环里比「延迟线 + 一帧」还多出至少一帧，就从头部丢一帧并淡入接上，
-      // 让实际缓冲回到延迟线目标（与回落用同一套淡入，不会咔哒）。
-      if (_zPrimed && _zCount >= _zDelay + n + _zCushion + 960) {
-        int drop = _zCount - (_zDelay + n);
-        if (drop > 960) drop = 960;
+      // 说出声后若环里积压超过正常水位，就从头部丢一帧并淡入接上（与回落用同一套淡入）。
+      //
+      // v5.0.10：修剪改成「突发感知」。旧阈值是「延迟线 + 一帧 + 余量 + 一帧」，
+      // 而引擎是 120ms 一块突发产出（5760 样本几乎一次推完），每来一块都超过该阈值，
+      // 于是变成"每块丢一帧"：XR 日志（5.0.7）实测 5700~7000 样本/秒 ≈ 6~7 帧/秒，
+      // 每帧一个淡入接缝，这就是 A 端听到的"清晰、频繁的咔咔"。
+      // 新阈值把一整个突发块算进正常水位；回收目标也停在「目标 + 一块突发」，
+      // 不会把刚吐出来的整块又砍掉。说话中（VAD 开）再多容忍一帧，绝不在字中间切。
+      int burstSpan = RB_MEANVC2_BURST_SPAN;
+      int speakPad = (_zGateSm > 0.5) ? RB_FRAME_OUT : 0;
+      if (_zPrimed &&
+          _zCount >= _zDelay + n + _zCushion + burstSpan + speakPad + RB_FRAME_OUT) {
+        int drop = _zCount - (_zDelay + n + burstSpan);
+        if (drop > RB_FRAME_OUT) drop = RB_FRAME_OUT;
         if (drop > 0) {
           _zRead = (_zRead + drop) % _zCap;
           _zCount -= drop;
@@ -2054,21 +2077,21 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       _zPrimed = YES;
       // v5.0.5：软余量平缓退还。
       // 反例：原来（5.0.4 之前）出声瞬间余量就是 0；如果这里改成一次性丢 60ms，
-      // 接缝处又是一声"咔"。所以只在「连续 3 秒没断流」之后，每 0.5 秒还 3.3ms，
-      // 60ms 余量约 9 秒退完；只要中途再断一次流，余量会被重新补满、计时清零。
-      if (_zCushion > 0 && _zCount >= _zDelay + n + 320) {
+      // 接缝处又是一声"咔"。所以只在「连续 3 秒没断流」之后慢慢还。
+      // v5.0.10：每次还 320（6.7ms、9 次）→ 每次 960（20ms、3 次）。
+      // 每次退还都要做一次淡入接缝，9 次接缝本身就是"偶发轻咔"的来源；
+      // 3 次更少、退得更快，实测延迟也更快回到 160ms 目标。
+      if (_zCushion > 0 && _zCount >= _zDelay + n + 960) {
         double nowC = CFAbsoluteTimeGetCurrent();
         if (_zCushionAt == 0) _zCushionAt = nowC;
         BOOL quiet = (_zLastUnderrunAt == 0) || (nowC - _zLastUnderrunAt > 3.0);
         if (quiet && nowC - _zCushionAt > 2.0) {
-          // 2 秒才动一次、一次 6.7ms：60ms 分 9 次还完（约 18 秒），
-          // 比"每 0.5 秒动一次"少 4 倍接缝，慢一点但更不容易听出来。
           _zCushionAt = nowC;
-          _zRead = (_zRead + 320) % _zCap;
-          _zCount -= 320;
-          _zCushion -= 320;
+          _zRead = (_zRead + 960) % _zCap;
+          _zCount -= 960;
+          _zCushion -= 960;
           if (_zCushion < 0) _zCushion = 0;
-          _zWasUnderrun = YES; // 用 12ms 升余弦淡入接上，不"咔"
+          _zWasUnderrun = YES; // 用 4ms 升余弦淡入接上，不"咔"
         }
       }
       if (!_zLoggedFirstOut) {
