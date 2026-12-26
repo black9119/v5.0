@@ -368,15 +368,20 @@ static OrtValue *makeTensor(rb_meanvc2 *c, void *data, size_t bytes, const int64
 
 static bool ortSessionCreate(rb_meanvc2 *c, const std::string &path,
                              OrtSessionOptions **soOut, OrtSession **sessOut,
-                             const char *tag) {
+                             const char *tag, int intraThreads) {
   OrtStatus *st = c->ort->CreateSessionOptions(soOut);
   if (st) {
     ortErr(c, st, "CreateSessionOptions");
     return false;
   }
-  // Single-threaded sessions: DiT is tiny per-op and multi-thread dispatch made
-  // it 2-5x slower in local measurements; content/vocoder are also short.
-  OrtStatus *trainSt = c->ort->SetIntraOpNumThreads(*soOut, 1);
+  // v5.0.7：会话内线程数按会话区分。5.0.6 之前三个会话全部 1 线程，A12 真机
+  // （iPhone XR）实测 DiT 3 步 78ms + vocoder 44ms + content 7ms = 129.5ms / 120ms
+  // 音频，引擎侧 RTF 1.08 已经超过实时，任何抖动都会欠载断流。
+  // DiT 是每次跑 3 步的 CFM 采样，vocoder 是纯卷积上采样，两者都能从 2 线程受益；
+  // content 只有 7ms 且调用频繁，继续单线程，避免和采集回调抢核。
+  // 注意：早期在 x86 上量过"DiT 多线程反而慢 2-5 倍"，那是 ORT spin-wait 在桌面
+  // 核数多时的表现；iOS ARM 上线程池行为不同，这次以真机分段耗时为准，慢就退回 1。
+  OrtStatus *trainSt = c->ort->SetIntraOpNumThreads(*soOut, intraThreads > 0 ? intraThreads : 1);
   if (trainSt) c->ort->ReleaseStatus(trainSt);
   trainSt = c->ort->SetInterOpNumThreads(*soOut, 1);
   if (trainSt) c->ort->ReleaseStatus(trainSt);
@@ -1011,14 +1016,16 @@ rb_meanvc2 *rb_meanvc2_create(const char *modelsDir, const char *voiceId) {
   if (st) { ortErr(c, st, "CreateCpuMemoryInfo"); return c; }
 
   std::string dir = modelsDir;
+  // v5.0.7：content 单线程（7ms、调用频繁，别抢采集回调的核）；
+  // DiT / vocoder 各 2 线程，用来把 XR 上 129.5ms/120ms 的引擎侧 RTF 压回 0.65 上下。
   if (!ortSessionCreate(c, dir + "/content_160ms.onnx", &c->soContent, &c->sContent,
-                        "load content_160ms.onnx"))
+                        "load content_160ms.onnx", 1))
     return c;
   if (!ortSessionCreate(c, dir + "/dit_120ms.onnx", &c->soDit, &c->sDit,
-                        "load dit_120ms.onnx"))
+                        "load dit_120ms.onnx", 2))
     return c;
   if (!ortSessionCreate(c, dir + "/vocoder.onnx", &c->soVoc, &c->sVoc,
-                        "load vocoder.onnx"))
+                        "load vocoder.onnx", 2))
     return c;
   if (!loadSpeaker(c, modelsDir, voiceId)) return c;
 

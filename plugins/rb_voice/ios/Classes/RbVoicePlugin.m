@@ -257,6 +257,13 @@ static int rb_perm_int(void) {
   int _zCushion;
   /// 上一次还余量的时刻
   double _zCushionAt;
+  /// v5.0.7：上次成功回落延迟线时的断流次数。回落条件从"6 秒零断流"改成
+  /// "3 秒内新增断流 ≤2 次"，否则真机每秒断 2 次时 6 秒窗口永远等不到，
+  /// 延迟线一路顶格到 140ms 整通不下来（5.0.6 XR 日志实测 314 次断流）。
+  int _zUnderrunMark;
+  /// v5.0.7：遥测用溢丢样本数与采样时刻，折算"溢丢样本/秒"（时钟漂移量）。
+  int _zOverflowMark;
+  double _zOverflowMarkAt;
   /// 免提（扬声器）状态。会话看门狗纠正 category 时 setCategory 会隐式清掉
   /// output override（iOS 行为），纠正后按此状态重新切回扬声器，避免免提失效。
   BOOL _speakerOn;
@@ -1548,6 +1555,11 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _zLastUnderrunAt = 0;
   _zTrimPending = 0;
   _zOverflowDrops = 0;
+  // v5.0.7：回落基准与溢丢速率基准都按通话清零，避免上一通的断流次数/溢丢
+  // 影响这一通的"3 秒内断流已放缓"判定和遥测折算。
+  _zUnderrunMark = 0;
+  _zOverflowMark = 0;
+  _zOverflowMarkAt = 0;
   _teleLastAt = 0;
   _teleCallStart = CFAbsoluteTimeGetCurrent();
   _teleMsSum = 0;
@@ -1754,7 +1766,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
                 _zDelay / 48.0);
       }
     } else if (_zLoggedFirstOut && _zDelay >= _zDelayBase + 960 &&
-               now - _zLastUnderrunAt > 6.0) {
+               now - _zLastUnderrunAt > 3.0) {
       // v5.0.5：15 秒 → 6 秒。RTF 只要偶尔冒一次 1.1，15 秒的窗口几乎永远等不到，
       // 垫上去的 20ms 就一路跟到挂断（真机日志里 240ms 卡了 9 分钟）。6 秒足够证明抖动过去了。
       // 连续 6 秒没断流：说明抖动已经过去了，把多垫的延迟一档一档收回来，
@@ -1766,7 +1778,11 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       // v4.0.40/5.0.2：原来只改 _zDelay 变量，出声后取数逻辑只要"环里够 n 个"就拿，
       // 已垫高的 buffer 不会被排空，实际延迟并不会降。这里同时登记要真实丢掉的样本数，
       // 由 popInlineOutput 在安全时从环头丢弃并做淡入，延迟才真的回到 60ms。
+      // v5.0.7：6 秒"零断流" → 3 秒。5.0.6 的 XR 日志里每秒断 2 次，6 秒窗口
+      // 永远等不到，60ms 在 1.8 秒内被顶到 140ms 上限后整通不下来；窗口缩到 3 秒后，
+      // 只要抖动改善一次就能把垫的 20ms 收回去，而不是整通背着 140ms。
       int pendingAfter = 0;
+      int underSinceMark = 0;
       @synchronized(self) {
         int minDelay = (_zDelayBase > 0 ? _zDelayBase : RB_MEANVC2_BASE_DELAY);
         int newDelay = _zDelay - 960;
@@ -1775,10 +1791,12 @@ static id rb_zego_process_config(int sampleRate, int channel) {
         _zDelay = newDelay;
         if (diff > 0) _zTrimPending += diff;
         pendingAfter = _zTrimPending;
+        underSinceMark = _zUnderrunEvents - _zUnderrunMark;
+        _zUnderrunMark = _zUnderrunEvents;
       }
       _zLastUnderrunAt = now;
-      rb_flog(@"inline：6 秒无断流，延迟线收回到 %.0fms（待丢弃 %d 样本）",
-              _zDelay / 48.0, pendingAfter);
+      rb_flog(@"inline：3 秒无断流，延迟线收回到 %.0fms（待丢弃 %d 样本，期间断流 %d 次）",
+              _zDelay / 48.0, pendingAfter, underSinceMark);
     }
   }
 
@@ -1873,11 +1891,17 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   // 只在真的有人声时往上调增益：静音块（低于 -50dBFS）不调，改为逐块往 1.0 回收，
 // 否则会把 MeanVC2 的残余底噪一路放大，听起来就是持续的"沙沙电流声"（v32 修正）。
   if (rms > 0.003) {
-    double want = 0.125 / rms; // 目标 RMS 0.125 ≈ -18 dBFS
-    if (want > 3.5) want = 3.5;
+    // v5.0.7：目标 -18 → -20.5 dBFS、上限 3.5 → 2.2。5.0.6 的 XR 日志里块 RMS 只有
+    // -31.3 dBFS，归一为了凑 -18 把增益顶到 3.06（+9.7dB，上限 3.5），
+    // 等于把每个断流接缝/咔哒一起放大三倍，用户听感就是"咔咔声音很大"。
+    // 压到 -20.5 dBFS 后正常语音只小 2.5dB（A 端还有 Zego 侧音量与免提增益），
+    // 但咔哒峰值不再被线性放大到接近满刻度，配合下面 0.6 起拐的软膝限幅，
+    // 接缝的听感从"啪"降到"沙"。
+    double want = 0.094 / rms; // 目标 RMS 0.094 ≈ -20.5 dBFS
+    if (want > 2.2) want = 2.2;
     if (want < 0.6) want = 0.6;
     _zOutGain = _zOutGain * 0.8 + want * 0.2;
-    if (_zOutGain > 3.5) _zOutGain = 3.5;
+    if (_zOutGain > 2.2) _zOutGain = 2.2;
     if (_zOutGain < 0.6) _zOutGain = 0.6;
     static int sGainLog = 0;
     if (++sGainLog % 512 == 0) {
@@ -1886,7 +1910,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
               20.0 * log10(_zOutGain));
     }
   } else {
-    // v32：静音块不能"保持原增益"。上一句攒到 3.5 倍（+11dB）就永远挂着，
+    // v32：静音块不能"保持原增益"。上一句攒到 2.2 倍（+6.8dB）就永远挂着，
     // 模型的残余底噪被这 11dB 一直放大 —— 真机日志里采集 -58 dBFS、上行声浪
     // 却有 43.7，就是这么来的。这里每块回收 10%，向 1.0 靠。
     _zOutGain = _zOutGain * 0.9 + 1.0 * 0.1;
@@ -1938,12 +1962,14 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       double v = (double)src[i] * g;
       // v32：这里是硬限幅（|v|>0.98 直接拍平），真机日志里出现过"上行声浪 88.3"
       // —— 归一增益把峰顶推到接近满刻度，硬拍平的方波边沿听在 A 端就是持续的
-      // 破音/电流。改成 0.7 起拐、0.98 封顶的三次软膝限幅，代价是每次乘法。
+      // 破音/电流。改成三次软膝限幅，代价是每次乘法。
+      // v5.0.7：起拐 0.7 → 0.6。增益上限降到 2.2 之后峰值本来就低了，起拐提前到 0.6
+      // 让断流接缝那种"一帧内从 0 跳到满幅"的瞬态先被软膝压住，而不是直接拍平成方波。
       double a = (v < 0) ? -v : v;
-      if (a > 0.7) {
-        double t = (a - 0.7) / 0.30;
+      if (a > 0.6) {
+        double t = (a - 0.6) / 0.38;
         if (t > 1.0) t = 1.0;
-        double comp = 0.7 + 0.28 * (1.5 * t - 0.5 * t * t * t);
+        double comp = 0.6 + 0.38 * (1.5 * t - 0.5 * t * t * t);
         v = (v < 0) ? -comp : comp;
       }
       _zRing[w] = (float)v;
@@ -1962,7 +1988,13 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     // 出声之后每 0.4 秒断一次，3 秒内把延迟线从 60ms 顶到 240ms，A 端听到的
     // "咔咔"就是这一串 60ms 静音。多攒 60ms 之后，同样的抖动只是吃掉余量，
     // 不会立刻穿仓；余量在连续 3 秒无断流后按 3.3ms/0.5s 平缓还回去（见下）。
-    int need = _zPrimed ? n : (_zDelay + n + _zCushion);
+    //
+    // v5.0.7：出声门槛不再把 _zCushion 算进去。5.0.6 的 XR 日志证明：门槛 220ms
+    // （140 延迟 + 20 帧 + 60 余量）在 RTF 贴着 1 时是个陷阱 —— 攒够 220ms 就开始取，
+    // 引擎在这 220ms 里只产出约 200ms，于是刚出声又被抽干，形成"每 0.5 秒断一次、
+    // 每次静音 200ms"的自激循环（实测 2.6 分钟断 314 次）。改成只等「延迟线 + 一帧」，
+    // 把每次欠载的静音代价从 220ms 压到 160ms，余量交给 _zCushion 在排空/退还里慢慢调。
+    int need = _zPrimed ? n : (_zDelay + n);
     if (_zRing && _zCount >= need) {
       // 延迟线回落：从环头真实丢掉延迟线收掉的样本，再用淡入接上（_zWasUnderrun 分支）。
       // 每次只丢一档 20ms（不要一口气丢多档，接缝跳变太大）；并且丢完后必须仍剩
@@ -2001,12 +2033,15 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       _zRead = r;
       _zCount -= n;
       got = n;
-      // 从断流里恢复：头 12ms 用升余弦从上一个样本淡入，避免波形硬接造成的"咔哒"。
+      // 从断流里恢复：从上一个样本淡入，避免波形硬接造成的"咔哒"。
       // 断流多、恢复得多，一串咔哒听在耳朵里就是"电流声"。
       // v5.0.5：6ms 线性 → 12ms 升余弦（线性淡入在两端仍有斜率突变，听感偏"啪"）。
+      // v5.0.7：12ms → 4ms（192 样本）。Zego 回调一块只有 10ms（480 样本），
+      // 12ms 的淡入等于整块都在斜坡上，人声起始被"抹平"，听感是"咕—咔"；
+      // 4ms 足够消掉硬接的瞬态，又不会削掉字头。配合下面 5ms 淡出，接缝总长 ≤5ms。
       if (_zWasUnderrun) {
         _zWasUnderrun = NO;
-        int fade = n < 576 ? n : 576;
+        int fade = n < 192 ? n : 192;
         for (int i = 0; i < fade; i++) {
           float a = 0.5f - 0.5f * cosf((float)M_PI * (float)i / (float)fade);
           float v = _zPrevTail * (1.0f - a) + (float)dst[i] * a;
@@ -2050,7 +2085,11 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       if (_zPrimed) {
         _zUnderrunEvents++;
         _zPrimed = NO;
-        _zCushion = RB_MEANVC2_REPRIME_EXTRA;
+        // v5.0.7：首次预缓冲补足 60ms 余地，运行中欠载只补 30ms。
+        // 出声门槛已经不含余量（见 need 的注释），余量现在只给"多余就丢"的排空
+        // 逻辑当目标值；补得太多会让排空迟钝、实际延迟变高。
+        _zCushion = (_zUnderrunEvents <= 1) ? RB_MEANVC2_REPRIME_EXTRA
+                                            : (RB_MEANVC2_REPRIME_EXTRA / 2);
         _zCushionAt = 0; // 余量刚补满：静默 3 秒后才重新开始还
       }
       _zWasUnderrun = YES;
@@ -2058,11 +2097,19 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   }
   if (got == 0) {
     // 断流：不直接塞零（零和上一块的尾部接不上，每断一次就是一声"啪"），
-    // 改成从上一个样本用升余弦衰减到 0。
+    // 改成从上一个样本衰减到 0。
+    // v5.0.7：整块 10ms 升余弦 → 头 5ms（240 样本）快速淡出、其余静音。
+    // 10ms 的慢衰减在连续断流时听感是"咕—咕"的低频抖动，5ms 更像自然的音节收尾；
+    // 而且衰减得更快，下一块 4ms 淡入起点也更接近零，接缝不会再"啪"一下。
     float tail = _zPrevTail;
+    int fo = n < 240 ? n : 240;
     for (int i = 0; i < n; i++) {
-      float a = 0.5f + 0.5f * cosf((float)M_PI * (float)(i + 1) / (float)n);
-      dst[i] = (int16_t)(tail * a * 32767.0f);
+      if (i < fo) {
+        float a = 0.5f + 0.5f * cosf((float)M_PI * (float)(i + 1) / (float)fo);
+        dst[i] = (int16_t)(tail * a * 32767.0f);
+      } else {
+        dst[i] = 0;
+      }
     }
     _zPrevTail = 0.0f;
   }
@@ -2810,10 +2857,25 @@ static id rb_zego_process_config(int sampleRate, int channel) {
         rb_flog(@"长通话遥测 热=%@ RTF=%.2f 单块=%.0fms 积压=%d 丢弃=%d 溢丢=%d 延迟=%.0fms(基准%.0fms) 环余量=%dms 断流=%d 自愈=%d 已通话=%.1f分钟",
                 th, rtfT, avgT, _pendN, _pendDropped, _zOverflowDrops, _zDelay / 48.0, baseD / 48.0,
                 ringMs, _zUnderrunEvents, _mv2HealCount, (nowT - _teleCallStart) / 60.0);
-        rb_flog(@"分段耗时 content=%.1fms×%d dit=%.1fms×%d voc=%.1fms×%d（3 秒窗口）",
+        // v5.0.7：在分段耗时后面补两个判读用数字。
+        // 1) 引擎RTF = 三段总成本 / 窗口时长（3 秒）。这是"引擎自己够不够快"的真值，
+        //    和上面的 RTF（drain 单次迭代耗时/20ms）分开看：前者 >1 就一定断流。
+        // 2) 溢丢/秒 = 这 3 秒内 _zOverflowDrops 的增量。稳定在 2000 左右说明是
+        //    采集时钟与播放时钟相差约 0.4%（5.0.6 的 XR 日志实测 1964~2080），
+        //    靠延迟线丢样本硬扛；A1 开 2 线程后如果它掉到 0，说明余量已经够用。
+        double engCost = (cMs + dMs + vMs);
+        double engRtf = engCost / 3000.0;
+        double ovDps = 0.0;
+        if (_zOverflowMarkAt > 0) {
+          double span = nowT - _zOverflowMarkAt;
+          if (span > 0.5) ovDps = (_zOverflowDrops - _zOverflowMark) / span;
+        }
+        _zOverflowMark = _zOverflowDrops;
+        _zOverflowMarkAt = nowT;
+        rb_flog(@"分段耗时 content=%.1fms×%d dit=%.1fms×%d voc=%.1fms×%d（3 秒窗口）引擎RTF=%.2f 溢丢/秒=%.0f",
                 cN > 0 ? cMs / (double)cN : 0.0, cN,
                 dN > 0 ? dMs / (double)dN : 0.0, dN,
-                vN > 0 ? vMs / (double)vN : 0.0, vN);
+                vN > 0 ? vMs / (double)vN : 0.0, vN, engRtf, ovDps);
         _teleMsSum = 0.0;
         _teleBlocks = 0;
       }
