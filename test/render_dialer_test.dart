@@ -10,12 +10,12 @@ import 'package:ios_voice_controller/dialer_screen.dart';
 /// 把 5.0.9 的拨号页真实渲染成 1242×2208 PNG，用于和用户的原生截图逐像素对比。
 ///
 /// 字体策略（Linux 上没有 iOS 系统字体）：
-///   .SF UI Display / .SF UI Text  ← Inter（照着 SF 做的开源字，字形最接近）
+///   .SF UI Display / .SF UI Text  ← 真正的 SF Pro（OTF，跳过明文 8.7MB 不入库）
 ///   PingFang SC                   ← Noto Sans CJK SC
 ///   CupertinoIcons / MaterialIcons ← Flutter 自带
 /// 布局、字号、间距、颜色、图标全部走 5.0.9 的真实代码。
 void main() {
-  const String inter = '/tmp/interf/extras/ttf';
+  const String sf = '/tmp/sfpro';
   const String cjk =
       '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc';
   const String cupertino =
@@ -35,15 +35,15 @@ void main() {
   }
 
   testWidgets('渲染 5.0.9 拨号页', (WidgetTester tester) async {
+    // 真 SF Pro：宽度与 iOS 原生完全一致（Inter 会宽 13%）
     await load('.SF UI Display', <String>[
-      '$inter/Inter-Light.ttf',
-      '$inter/Inter-Regular.ttf',
-      '$inter/Inter-Medium.ttf',
-      '$inter/Inter-SemiBold.ttf',
+      '$sf/SF-Pro-Display-Regular.otf',
+      '$sf/SF-Pro-Display-Medium.otf',
+      '$sf/SF-Pro-Text-Semibold.otf',
     ]);
     await load('.SF UI Text', <String>[
-      '$inter/Inter-Regular.ttf',
-      '$inter/Inter-Medium.ttf',
+      '$sf/SF-Pro-Text-Regular.otf',
+      '$sf/SF-Pro-Text-Semibold.otf',
     ]);
     await load('PingFang SC', <String>[cjk]);
     // Icon 数据的 fontPackage 是 cupertino_icons，Flutter 实际查找的族名带包前缀

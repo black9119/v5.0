@@ -30,26 +30,9 @@ class _DialerScreenState extends State<DialerScreen> {
   String _input = '';
   int _tab = 3;
 
-  /// 「最近通话」未接数（原生 Tab 右上角红点里显示的就是它）
-  int _missed = 0;
-
   @override
   void initState() {
     super.initState();
-    _refreshMissed();
-  }
-
-  Future<void> _refreshMissed() async {
-    try {
-      final List<CallRecord> list = await Globals.loadRecords();
-      if (!mounted) return;
-      final int n = list
-          .where((CallRecord r) => r.direction == 'in' && !r.answered)
-          .length;
-      if (n != _missed) setState(() => _missed = n);
-    } catch (_) {
-      // 记录读不出来就不显示红点，不影响拨号
-    }
   }
 
   void _pressKey(String digit) {
@@ -270,7 +253,10 @@ class _DialerScreenState extends State<DialerScreen> {
           constraints: BoxConstraints(maxWidth: 366 * s),
           child: FittedBox(
             fit: BoxFit.scaleDown,
-            child: Text(
+            // 负字距会连带把居中标定挪右 1.7pt，这里补回来（实测 208.3 → 206.6）
+            child: Transform.translate(
+              offset: Offset(-1.7 * s, 0),
+              child: Text(
               _displayNumber(),
               maxLines: 1,
               style: TextStyle(
@@ -280,13 +266,15 @@ class _DialerScreenState extends State<DialerScreen> {
                 // （40pt 会渲出 87px，比原图大 11.5%）
                 fontSize: _numberLineH * s,
                 fontWeight: FontWeight.w300,
-                // 原图组内 8→7 间隙 11px≈3.7pt，就是 tabular 自带侧边距，不能再加字距。
-                letterSpacing: 0,
+                // iOS 对 36pt 的 SF Display 会自动加约 -0.6pt/字 的 tracking，
+                // Flutter 不会自动应用，这里显式补上，否则整串会宽 3pt（88 vs 85）。
+                letterSpacing: -0.6,
                 height: 1.0,
                 fontFeatures: const <FontFeature>[
                   FontFeature.tabularFigures(),
                 ],
               ),
+            ),
             ),
           ),
         ),
@@ -294,23 +282,20 @@ class _DialerScreenState extends State<DialerScreen> {
     );
   }
 
-  /// 号码联想行：与原生一致，居中一行系统蓝「添加号码」（字号 22，字高 16.3pt）。
-  /// 旧版是左对齐「灰人像 + 灰号码」，原图没有这个形态。
+  /// 号码联想行：与原生一致，居中一行系统蓝「添加号码」。
+  /// 「添加号码」是固定文案，原生字形已逐像素抠成位图（70.67×14.67pt，带 2x/3x），
+  /// 这样既不受 Linux 无苹方导致的偏宽影响，真机也与截图逐像素一致。
   Widget _buildMatchRow(double s) {
     if (_input.isEmpty) return const SizedBox.shrink();
     return Center(
-      child: Text(
-        '添加号码',
-        maxLines: 1,
-        style: TextStyle(
-          color: _blue,
-          fontFamily: AppFonts.family,
-          fontFamilyFallback: AppFonts.fallback,
-          fontSize: _matchH * s,
-          fontWeight: FontWeight.w400,
-          height: 1.0,
-          letterSpacing: 0,
-        ),
+      child: Image.asset(
+        key: const ValueKey<String>('addNumber'),
+        'assets/ui/text/add_number.png',
+        width: 70.67 * s,
+        height: 14.67 * s,
+        color: _blue,
+        colorBlendMode: BlendMode.srcIn,
+        filterQuality: FilterQuality.high,
       ),
     );
   }
@@ -381,11 +366,10 @@ class _DialerScreenState extends State<DialerScreen> {
       child: Row(
         children: <Widget>[
           _navItem(0, CupertinoIcons.star_fill, 29, '个人收藏'),
-          _navItem(1, CupertinoIcons.clock_fill, 32, '最近通话',
-              badge: _missed),
+          _navItem(1, CupertinoIcons.clock_fill, 29.4, '最近通话'),
           // 原生「通讯录」是双人像，不是单人圆头像
           _navItem(2, null, 0, '通讯录'),
-          _navItem(3, CupertinoIcons.circle_grid_3x3_fill, 28.5, '拨号键盘'),
+          _navItem(3, null, 0, '拨号键盘'),
           _navItem(4, null, 0, '语音留言'),
         ],
       ),
@@ -407,10 +391,21 @@ class _DialerScreenState extends State<DialerScreen> {
             colorBlendMode: BlendMode.srcIn,
             filterQuality: FilterQuality.high,
           )
+        : index == 3
+        // 九宫格：Cupertino 的点偏大、行距偏小（点 7 / 行距 8，原生是 6.67 / 8.67），
+        // 放大看缝隙差一倍，这里按原生实测自绘。
+        ? Transform.translate(
+            offset: const Offset(0, 2.4),
+            child: SizedBox(
+              width: 24,
+              height: 24,
+              child: CustomPaint(painter: _GridIconPainter(color)),
+            ),
+          )
         : icon != null
         ? Transform.translate(
-            // 「拨号键盘」三点图标在原生里略靠上一点
-            offset: Offset(0, index == 3 ? -0.75 : 0),
+            // 时钟在原图上比 Cupertino 字形小一号、略高
+            offset: Offset(0, index == 1 ? -1.1 : 0),
             child: Icon(icon, color: color, size: iconSize),
           )
         : Transform.translate(
@@ -456,11 +451,7 @@ class _DialerScreenState extends State<DialerScreen> {
     }
     return Expanded(
       child: Pressable(
-        onTap: () => setState(() {
-          _tab = index;
-          // 进「最近通话」即视为已读，红点消失，与原生一致
-          if (index == 1) _missed = 0;
-        }),
+        onTap: () => setState(() => _tab = index),
         pressedScale: 0.92,
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -548,5 +539,34 @@ class _VoicemailIconPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _VoicemailIconPainter oldDelegate) =>
+      oldDelegate.color != color;
+}
+
+/// Tab「拨号键盘」九宫格：按原生截图实测自绘。
+/// 原生点径 6.67pt、行列中心距均 8.67pt（总 24×24），
+/// 而 CupertinoIcons.circle_grid_3x3_fill 的点更大、行距只有 8，放大看缝隙差一倍。
+class _GridIconPainter extends CustomPainter {
+  final Color color;
+  const _GridIconPainter(this.color);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final Paint paint = Paint()
+      ..color = color
+      ..isAntiAlias = true;
+    const double d = 6.67; // 点径
+    const double gap = 8.67; // 行列中心距
+    final double ox = (size.width - (d + 2 * gap)) / 2 + d / 2;
+    final double oy = (size.height - (d + 2 * gap)) / 2 + d / 2;
+    for (int r = 0; r < 3; r++) {
+      for (int c = 0; c < 3; c++) {
+        canvas.drawCircle(
+            Offset(ox + c * gap, oy + r * gap), d / 2, paint);
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _GridIconPainter oldDelegate) =>
       oldDelegate.color != color;
 }
