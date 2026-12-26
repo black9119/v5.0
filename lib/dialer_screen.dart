@@ -236,6 +236,27 @@ class _DialerScreenState extends State<DialerScreen> {
     );
   }
 
+  /// 号码显示：按中国大陆 3-4-4 分组加空格，与原生 iOS 电话一致
+  /// （输入第 4 位就出现第一处空格：1870 → 「187 0」，11 位时「187 0123 4567」）。
+  /// 含 * / # 的 USSD 号码原生不分组，这里同样原样显示。
+  String _displayNumber() {
+    if (_input.isEmpty) return _input;
+    if (_input.contains('*') || _input.contains('#')) return _input;
+    const List<int> groups = <int>[3, 4, 4];
+    final StringBuffer b = StringBuffer();
+    int i = 0;
+    int g = 0;
+    while (i < _input.length) {
+      final int take = g < groups.length ? groups[g] : 4;
+      if (i > 0) b.write(' ');
+      final int end = math.min(i + take, _input.length);
+      b.write(_input.substring(i, end));
+      i = end;
+      g++;
+    }
+    return b.toString();
+  }
+
   /// 号码显示区：空态就是原生那一整块 178pt 留白（小屏会按可用高度压缩）；
   /// 有输入时号码居中显示，下面保留联系人联想行。
   Widget _buildInputArea(double s) {
@@ -251,14 +272,19 @@ class _DialerScreenState extends State<DialerScreen> {
               child: FittedBox(
                 fit: BoxFit.scaleDown,
                 child: Text(
-                  _input,
+                  _displayNumber(),
                   maxLines: 1,
                   style: TextStyle(
                     color: Colors.black,
                     fontFamily: AppFonts.displayFamily,
-                    fontSize: 40 * s,
+                    // v5.0.7：40 → 36。原图（1242×2208 @3x）号码字形高 78px = 26pt，
+                    // SF Display 数字高约 0.714em → 字号 36pt；我们原来 40pt 渲出 87px，
+                    // 比原图大 11.5%。
+                    // letterSpacing 1 → 0：原图同一分组内 8→7 的间隙只有 11px（≈3.7pt），
+                    // 就是 SF tabular 数字自带的侧边距；我们 23px，多出来的正是这 1pt 字距。
+                    fontSize: 36 * s,
                     fontWeight: FontWeight.w300,
-                    letterSpacing: 1,
+                    letterSpacing: 0,
                     fontFeatures: const <FontFeature>[
                       FontFeature.tabularFigures(),
                     ],
