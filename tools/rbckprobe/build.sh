@@ -26,14 +26,12 @@ else
 fi
 
 "$CC" -target "$TARGET" -isysroot "$SDK" -fobjc-arc -O2 \
-  -fapplication-extension \
   -install_name /Library/MobileSubstrate/DynamicLibraries/rbckprobe.dylib \
   -dynamiclib -o "$STAGE/rbckprobe.dylib" "$ROOT/rbckprobe.m" \
   -framework Foundation -framework UIKit -framework CallKit -framework AVFoundation \
   -framework Security
 
 # ---- 组 deb ----
-cp "$STAGE/rbckprobe.dylib" "$STAGE/../rbckprobe.dylib" 2>/dev/null || true
 cp "$STAGE/rbckprobe.dylib" "$ROOT/deb/Library/MobileSubstrate/DynamicLibraries/"
 chmod +x "$ROOT/deb/DEBIAN/postinst"
 
@@ -43,7 +41,7 @@ printf '2.0\n' > "$PKG/debian-binary"
 ( cd "$ROOT/deb" && tar -czf "$PKG/control.tar.gz" ./DEBIAN )
 ( cd "$ROOT/deb" && tar -czf "$PKG/data.tar.gz" ./Library )
 # data.tar.gz 里不要带 ./DEBIAN
-( cd "$PKG" && ar -q "$OUT/rbckprobe_0.1.0_iphoneos-arm.deb" debian-binary control.tar.gz data.tar.gz )
+( cd "$PKG" && ar -rc "$OUT/rbckprobe_0.1.0_iphoneos-arm.deb" debian-binary control.tar.gz data.tar.gz )
 
 echo "[probe] dylib 大小："
 ls -l "$ROOT/deb/Library/MobileSubstrate/DynamicLibraries/rbckprobe.dylib"
