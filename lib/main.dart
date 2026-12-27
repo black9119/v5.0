@@ -8,7 +8,7 @@ import 'dialer_screen.dart';
 import 'globals.dart';
 import 'package:rb_voice/rb_voice.dart';
 
-const String kBuildTag = 'v5014+15';
+const String kBuildTag = 'v5018+19'; // v5.0.18：之前一直写死 v5014+15，日志误判版本
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();

@@ -242,6 +242,19 @@ class RbVoice {
     } catch (_) {}
   }
 
+  /// v5.0.18：B 端近距离熄屏（原生电话同款，同步 4.0.56）。
+  ///
+  /// 开：贴脸关背光、抬手自动亮屏，熄灭期间触摸不生效；
+  /// 关：立刻撤黑幕并还原原亮度。
+  /// 只在 B 端通话态调用，挂断/退出必须成对关闭，否则普通页面也会贴脸黑屏。
+  Future<void> setProximity({bool on = false}) async {
+    try {
+      await _channel.invokeMethod<void>('setProximity', <String, dynamic>{
+        'on': on,
+      });
+    } catch (_) {}
+  }
+
   /// 放一声 880Hz 自检音，验证本机输出链路（会话/路由/引擎）是否活着。
   Future<void> playProbe() async {
     try {
