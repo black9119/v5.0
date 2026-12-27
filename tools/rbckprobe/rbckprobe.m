@@ -1,4 +1,4 @@
-// rbckprobe.m —— 路线 A（CallKit）可行性探针 V0.1
+// rbckprobe.m —— 路线 A（CallKit）可行性探针 V0.2（rootful / rootless 双版）
 //
 // 目的：一次实验回答三个问题，决定 A 端要不要走 CallKit
 //   1) callservicesd 是否接受「MobilePhone 进程」作为 CallKit 客户端（发起通话能否真的出现系统通话界面）
@@ -70,6 +70,12 @@ static void dumpEntitlements(void) {
   }
   CFRelease(task);
   L(@"bundle=%@ pid=%d", [[NSBundle mainBundle] bundleIdentifier], (int)getpid());
+  L(@"系统=%@ 机型=%@", [UIDevice currentDevice].systemVersion,
+    [UIDevice currentDevice].model);
+  BOOL rl = access("/var/jb", F_OK) == 0;
+  L(@"越狱形态=%@（/var/jb %@，编译位 RB_ROOTLESS=%d）",
+    rl ? @"rootless" : @"rootful", rl ? @"存在" : @"不存在", RB_ROOTLESS);
+  L(@"bundle 路径=%@", [[NSBundle mainBundle] bundlePath]);
 }
 
 // ---------------- provider ----------------
@@ -126,6 +132,8 @@ static void dumpEntitlements(void) {
                                // 这一步报错就是「callservicesd 不接受我们」，路线 A 直接判死
                                L(@"!! CXStartCallAction 失败：%@ (code=%ld domain=%@)",
                                  err.localizedDescription, (long)err.code, err.domain);
+                               if (err.userInfo.count)
+                                 L(@"   失败详情：%@", err.userInfo);
                              } else {
                                L(@"CXStartCallAction 已受理，等系统画界面");
                              }
