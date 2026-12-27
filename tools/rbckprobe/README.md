@@ -1,4 +1,4 @@
-# rbckprobe —— 路线 A（CallKit）可行性探针
+# rbckprobe —— 路线 A（CallKit）可行性探针（0.2，rootful / rootless 双包）
 
 一次实验回答三件事，决定 A 端要不要走 CallKit：
 
@@ -9,12 +9,16 @@
 ## 上机步骤
 
 ```bash
-# 1) 编包（macOS 本地或 CI 的 build-probe.yml）
+# 1) 编包（macOS 本地或 CI 的 build-probe.yml）——一次出两个包
 tools/rbckprobe/build.sh
 
-# 2) 装到 6 Plus
-scp tools/rbckprobe/out/rbckprobe_0.1.0_iphoneos-arm.deb root@<6plus-ip>:/tmp/
-ssh root@<6plus-ip> "dpkg -i /tmp/rbckprobe_0.1.0_iphoneos-arm.deb"
+# 2a) XR / iOS 18 + Dopamine 3（rootless）
+scp tools/rbckprobe/out/rbckprobe_0.2.0_iphoneos-arm64.deb root@<xr-ip>:/var/root/
+ssh root@<xr-ip> "/var/jb/usr/bin/dpkg -i /var/root/rbckprobe_0.2.0_iphoneos-arm64.deb; killall -9 MobilePhone"
+
+# 2b) 6 Plus / iOS 12（rootful，checkra1n/unc0ver）
+scp tools/rbckprobe/out/rbckprobe_0.2.0_iphoneos-arm.deb root@<6plus-ip>:/tmp/
+ssh root@<6plus-ip> "dpkg -i /tmp/rbckprobe_0.2.0_iphoneos-arm.deb"
 
 # 3) 想让探针通话一直挂着做来电实验
 ssh root@<6plus-ip> "touch /var/mobile/Library/rbck.keep"
@@ -35,6 +39,14 @@ ssh root@<6plus-ip> "tail -f /var/mobile/Library/Logs/rbck/ck.log"
 | 真实通话挂断后 `isOnHold=0` | 恢复也由系统代劳 |
 | `★ didActivateAudioSession` 出现在通话建立时 | 音频必须从这里的 session 启动，VPIO 启动点要改 |
 | 一直没有 `performSetHeldCallAction` | 系统没把我们的通话当可保持对象 → 只能走路线 B（伪造界面 + 自建状态机） |
+
+## 0.2 的改动
+
+- 一次编出 rootful（`/Library/MobileSubstrate/...`）与 rootless（`/var/jb/Library/MobileSubstrate/...`）两个 deb，
+  rootless 用 `Architecture: iphoneos-arm64`、`Depends: ellekit | mobilesubstrate`。
+- 日志开头多三行自检：系统版本/机型、`/var/jb` 是否存在与编译位 `RB_ROOTLESS`、bundle 路径。
+  这三行对不上就说明包装错形态或没注入，别急着看后面的结论。
+- 失败时额外打印 `error.userInfo`，便于区分「被拒」和「参数不对」。
 
 ## 备注
 
