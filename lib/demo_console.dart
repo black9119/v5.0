@@ -360,7 +360,6 @@ class _DemoConsoleState extends State<DemoConsole> {
           ),
           CupertinoSwitch(
             value: value,
-            activeTrackColor: _blue,
             onChanged: onChanged,
           ),
         ],
