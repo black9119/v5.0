@@ -103,9 +103,8 @@ static void dumpEntitlements(void) {
   CXProviderConfiguration *cfg =
       [[CXProviderConfiguration alloc] initWithLocalizedName:@"RB探针"];
   cfg.supportsVideo = NO;
-  cfg.supportsHolding = YES;    // 关键：声明可被保持，系统才会在真实来电话时下发 hold
-  cfg.supportsGrouping = NO;    // 跨媒体无法合并，和"运营商不支持三方"时的原生表现一致
-  cfg.supportsDTMF = YES;
+  // 注意：iOS 12 的 CXProviderConfiguration 没有 supportsHolding 等字段，
+  // 「可被保持 / 不可合并」是在 per-call 的 CXCallUpdate 上声明的（见下发 updateCapabilities）
   cfg.maximumCallGroups = 1;
   cfg.maximumCallsPerCallGroup = 1;
   cfg.supportedHandleTypes = [NSSet setWithObject:@(CXHandleTypePhoneNumber)];
@@ -120,7 +119,7 @@ static void dumpEntitlements(void) {
   CXStartCallAction *act = [[CXStartCallAction alloc] initWithCallUUID:self.uuid handle:h];
   act.contactIdentifier = @"RB探针";
   __weak RBProbe *ws = self;
-  [self.controller requestTransaction:[CXTransaction transactionWithActions:@[ act ]]
+  [self.controller requestTransaction:[[CXTransaction alloc] initWithActions:@[ act ]]
                            completion:^(NSError *err) {
                              RBProbe *ss = ws;
                              if (err) {
@@ -147,7 +146,7 @@ static void dumpEntitlements(void) {
                  dispatch_get_main_queue(), ^{
                    L(@"10 分钟到，探针自动挂断");
                    CXEndCallAction *e = [[CXEndCallAction alloc] initWithCallUUID:self.uuid];
-                   [self.controller requestTransaction:[CXTransaction transactionWithActions:@[ e ]]
+                   [self.controller requestTransaction:[[CXTransaction alloc] initWithActions:@[ e ]]
                                             completion:^(NSError *err) {
                                               L(@"自动挂断结果：%@",
                                                 err ? err.localizedDescription : @"ok");
@@ -172,6 +171,11 @@ static void dumpEntitlements(void) {
 
 - (void)provider:(CXProvider *)provider performStartCallAction:(CXStartCallAction *)action {
   L(@"performStartCallAction 收到 handle=%@", action.handle.value);
+  CXCallUpdate *up = [[CXCallUpdate alloc] init];
+  up.supportsHolding = YES;   // 关键：让系统在真实来电话时可以「保持」我们这通
+  up.supportsGrouping = NO;   // 跨媒体无法合并，与运营商不支持三方时的原生表现一致
+  up.supportsDTMF = YES;
+  [provider reportCallWithUUID:action.callUUID updated:up];
   [provider reportOutgoingCallWithUUID:action.callUUID startedConnectingAtDate:[NSDate date]];
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                  dispatch_get_main_queue(), ^{
