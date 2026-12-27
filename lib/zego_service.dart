@@ -319,12 +319,15 @@ class ZegoService {
       _startLevelMonitor();
       // 走听筒了，音量给满（听筒比扬声器轻 10dB 以上，80 会嫌小）
       // Zego 拉流音量范围 0~200（100 只是默认值，不是上限）。
-      // 4.0.38：A 端 200→140，给喇叭留线性区，避免满幅失真使系统 AEC 失效而免提啸叫；
-      // B 端保持 100。
-      final int playVolume = _userId == 'A_User' ? 140 : 100;
+      // 4.0.38：A 端 200→140，给喇叭留线性区，避免满幅失真使系统 AEC 失效而免提啸叫。
+      // v5.0.17：B 端 100 → 200。B 走听筒（receiver）+ VoiceChat 模式，系统本身把输出
+      // 压得很轻（比媒体播放低 10dB 以上），用户反馈"必须贴耳朵才听得清"。Zego 播放音量
+      // 上限就是 200（0~200，100 只是默认值），把这 6dB 数字增益吃满，不动会话/路由，
+      // 因此不引入回声风险。想不贴耳朵听仍需外放（另议 AEC）。
+      final int playVolume = _userId == 'A_User' ? 140 : 200;
       await ZegoExpressEngine.instance.setPlayVolume(streamId, playVolume);
-      debugPrint('[Zego] 开始拉流 $streamId');
-      RbVoice.instance.logf('Zego 开始拉流 $streamId');
+      debugPrint('[Zego] 开始拉流 $streamId 播放音量=$playVolume');
+      RbVoice.instance.logf('Zego 开始拉流 $streamId 播放音量=$playVolume');
     } catch (e) {
       _playingStreams.remove(streamId);
       debugPrint('[Zego] 拉流失败 $streamId: $e');
