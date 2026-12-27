@@ -104,7 +104,7 @@ static void dumpEntitlements(void) {
       [[CXProviderConfiguration alloc] initWithLocalizedName:@"RB探针"];
   cfg.supportsVideo = NO;
   // 注意：iOS 12 的 CXProviderConfiguration 没有 supportsHolding 等字段，
-  // 「可被保持 / 不可合并」是在 per-call 的 CXCallUpdate 上声明的（见下发 updateCapabilities）
+  // 「可被保持 / 不可合并」是在 per-call 的 CXCallUpdate 上声明的（见 performStartCallAction 里下发的 CXCallUpdate）
   cfg.maximumCallGroups = 1;
   cfg.maximumCallsPerCallGroup = 1;
   cfg.supportedHandleTypes = [NSSet setWithObject:@(CXHandleTypePhoneNumber)];
