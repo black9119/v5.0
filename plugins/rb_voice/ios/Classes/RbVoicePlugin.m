@@ -3,6 +3,7 @@
 #import "RbMeanvc2.h"
 #import "rb_wsola.h"
 #import "rb_ns.h"
+#import "rb_asrc.h"
 #import "RbVpioEngine.h"
 
 #import <AVFoundation/AVFoundation.h>
@@ -33,7 +34,9 @@
 /// 断流想放宽延迟线又已顶到 140 上限，修剪和放宽在整通电话里来回拉锯
 /// （实测断流 45 次/24s ≈ 2 次/秒、溢丢 5700~7000 样本/秒 ≈ 6~7 帧/秒）。
 /// 200ms 后环底余量 80ms，扛得住一个完整突发块，断流趋近 0；代价端到端 +60ms。
-#define RB_MEANVC2_MAX_DELAY 10560
+/// v5.0.16：上限 220 → 340ms。ASRC 变速消费之后，延迟线不再是"一次性补偿"，
+/// 而是水位目标（只影响目标水位、不再丢样本）；上限抬高只用于"连续断流"这种病态情况。
+#define RB_MEANVC2_MAX_DELAY 16320
 /// v4.0.26：预缓冲基准从 40ms 提到 60ms，多垫 20ms 吸收 A12 纯 CPU 推理抖动，
 /// 减少偶发断流导致的咔咔声（端到端延迟 +20ms）。
 /// v5.0.10：60ms → 160ms。原因：引擎按 120ms 一块「突发」产出，Zego 按 10ms 匀速取走，
@@ -41,7 +44,12 @@
 /// 160ms 目标给出 40~60ms 环底余量（一个完整突发块 + 一帧），断流从 2 次/秒降到接近 0。
 /// 这是"根治咔咔"的必要交换：端到端 +100ms，换来通话全程无静音洞、无丢帧接缝。
 /// 注意回落底线也是它（_zDelayBase = BASE_DELAY），所以不会 3 秒后又收回 60ms 再穿仓。
-#define RB_MEANVC2_BASE_DELAY 7680
+/// v5.0.16：160 → 260ms，而且语义变了 —— 它不再是"必须攒够才出声的延迟线"，
+/// 而是 ASRC 水位控制器（rb_asrc.h）的**目标水位**。引擎按 120~160ms 一块突发产出、
+/// Zego 按 10ms 匀速取走，锯齿幅度等于块长；目标水位必须 ≥ 块长 + 抖动余量才不穿仓。
+/// 260ms = 一个 160ms 突发块 + 100ms 余量，仿真（tools/asrc_sim.c）里 9 种生产形态
+/// 全部零断流。代价是端到端 +100ms，换掉的是"每 1.8 秒一声咔"。
+#define RB_MEANVC2_BASE_DELAY 12480
 /// v5.0.10：引擎一块突发的样本数（120ms @48k）。修剪阈值必须把它算进正常水位，
 /// 否则每来一块就丢一帧——5.0.7 的 XR 日志实测 6~7 次淡入接缝/秒，就是"清晰频繁的咔咔"。
 #define RB_MEANVC2_BURST_SPAN 5760
@@ -230,6 +238,9 @@ static int rb_perm_int(void) {
   double _zGateSm;       // 逐样本平滑后的门值 0~1
   double _zLastGateLog;  // 上次打门控日志的时刻（秒）
   float _zPrevTail;      // 上一次输出的最后一个样本，用于 underrun 淡出/淡入
+  /// v5.0.16：变速消费控制器（见 rb_asrc.h）。用 ±0.8% 的读取速率差把水位稳在
+  /// 目标上，取代"丢样本 / 填静音"两种会产生接缝的纠偏方式。
+  rb_asrc_t _zAsrc;
   BOOL _zWasUnderrun;    // 上一块是不是断流（用来做淡入）
   int _zUnderrunEvents;  // 断流次数（不是样本数），用来自适应加延迟
   int _zUnderrunSeen;    // 上一次已处理到的断流次数（原来是 static，会跨通话串味）
@@ -1005,6 +1016,7 @@ static int rb_perm_int(void) {
       _zCushion = RB_MEANVC2_REPRIME_EXTRA;
       _zCushionAt = 0;
       _zTrimPending = 0;
+      rb_asrc_reset(&_zAsrc); // v5.0.16：变速状态随延迟线一起复位
     }
     _voice = [v copy];
     if (_voice.length == 0) return;
@@ -1671,10 +1683,11 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 /// 才不断流"的证据，90ms 是拍脑袋给的；现在断流会自适应 +20ms 一档往上加，
 /// 所以基准给低一档更合适——垫子不够它自己会长，垫多了没人替它收。
 - (void)applyInlineDelayForRate:(int)sr bluetooth:(BOOL)bt {
-  int delay = RB_MEANVC2_BASE_DELAY; // 60ms @48k；蓝牙同样靠自适应按需加长
+  int delay = RB_MEANVC2_BASE_DELAY; // 260ms @48k 的 ASRC 目标水位；蓝牙/热降频靠自适应按需抬高
   _zDelayBase = delay;
   @synchronized(self) {
-    _zTrimPending = 0; // 换格式/路由时环形缓冲整体清空，未执行的回落一并作废
+    _zTrimPending = 0;
+    rb_asrc_reset(&_zAsrc); // v5.0.16：变速状态随延迟线一起复位（换格式/路由时环整体清空）
   }
   if (_zDelay != delay) {
     rb_flog(@"inline：延迟线 %d → %d 样本（%.0fms → %.0fms，蓝牙=%d）",
@@ -1745,8 +1758,11 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   // 外面再垫 40ms 预缓冲抹平抖动；真断流时自动 +20ms 一档并重新预缓冲。
   _zDelay = RB_MEANVC2_BASE_DELAY;
   _zDelayBase = RB_MEANVC2_BASE_DELAY;
+  // v5.0.16：变速消费控制器初始化（±0.8% 速率、15ms 死区）
+  rb_asrc_init(&_zAsrc, 0.008, 720);
   _zLastUnderrunAt = 0;
   _zTrimPending = 0;
+  rb_asrc_reset(&_zAsrc); // v5.0.16：变速状态随延迟线一起复位
   _zOverflowDrops = 0;
   // v5.0.7：回落基准与溢丢速率基准都按通话清零，避免上一通的断流次数/溢丢
   // 影响这一通的"3 秒内断流已放缓"判定和遥测折算。
@@ -1871,6 +1887,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       _zCushion = RB_MEANVC2_REPRIME_EXTRA;
       _zCushionAt = 0;
       _zTrimPending = 0;
+      rb_asrc_reset(&_zAsrc); // v5.0.16：变速状态随延迟线一起复位
       // 不在这里碰 _engLock：Zego 回调是实时线程，推理线程一持有 _engLock
       // 就是 100ms+，会把这次回调整个卡住。只立个标记，让推理线程在下一块
       // 之前复位重采样器和内部输出环（旧格式残留 ~80ms 数据不能放到新格式里）。
@@ -1896,8 +1913,14 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   if (_zCallbacks % 300 == 0) {
     // 同上：格式化字符串也是 autorelease 对象，音频线程上一样要自带池
     @autoreleasepool {
-      rb_flog(@"inline 健康 回调=%d 次 采样率=%d 断流=%d 次 延迟=%.0fms 增益=%.2f",
-              _zCallbacks, sr, _zUnderrunEvents, _zDelay / 48.0, _zOutGainSm);
+      // v5.0.16：ASRC 遥测 —— 水位/变速/贴限率。判读：
+      //   水位贴着目标 → 控制器在跟；变速常年 ±0.8% 贴限 → 生产长期偏快/偏慢（时钟口径差）；
+      //   断流仍 >0 → 目标水位还不够或者引擎真的在饿。
+      rb_flog(@"inline 健康 回调=%d 次 采样率=%d 断流=%d 次 目标水位=%.0fms 当前水位=%.0fms "
+              @"变速=%+.2f%%(%.2f~%.2f) 贴限=%ld/%ld 排水=%ld 补水=%ld 增益=%.2f",
+              _zCallbacks, sr, _zUnderrunEvents, _zDelay / 48.0, _zCount / 48.0,
+              _zAsrc.rate * 100.0, _zAsrc.stepMin, _zAsrc.stepMax, _zAsrc.satFrames,
+              _zAsrc.calls, _zAsrc.upFrames, _zAsrc.downFrames, _zOutGainSm);
     }
   }
   // ---- 采样率对齐 ----
@@ -1943,8 +1966,10 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     return;
   }
 
-  // 自适应延迟：一旦发生断流（推理偶发慢于 26ms），把延迟线临时加长 20ms，
-  // 最多加到 120ms。宁可略慢，也不要一块一块地断——断流是"电流声"的另一个来源。
+  // 水位目标自适应：真断流（引擎这一拍没喂上）就把 ASRC 的目标水位抬 40ms，
+  // 连续 3 秒不再断就一档一档收回来。
+  // v5.0.16：这里不再"丢样本"—— 目标水位只是控制器的一个参数，
+  // 水位比目标高时 ASRC 会以 +0.8% 的速率把它读掉，全程波形连续、无接缝。
   {
     double now = CFAbsoluteTimeGetCurrent();
     if (_zUnderrunEvents != _zUnderrunSeen) {
@@ -1952,44 +1977,29 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       _zLastUnderrunAt = now;
       if (_zDelay < RB_MEANVC2_MAX_DELAY) {
         @synchronized(self) {
-          _zDelay += 960;
-          _zTrimPending = 0; // 又要垫宽，作废还没执行的回落
+          _zDelay += 1920; // +40ms
+          if (_zDelay > RB_MEANVC2_MAX_DELAY) _zDelay = RB_MEANVC2_MAX_DELAY;
         }
-        rb_flog(@"inline：检测到断流(第%d次)，延迟线放宽到 %.0fms", _zUnderrunEvents,
-                _zDelay / 48.0);
+        rb_flog(@"inline：检测到断流(第%d次)，ASRC 目标水位抬到 %.0fms（水位 %.0fms 变速 %+.2f%%）",
+                _zUnderrunEvents, _zDelay / 48.0, _zCount / 48.0, _zAsrc.rate * 100.0);
       }
-    } else if (_zLoggedFirstOut && _zDelay >= _zDelayBase + 960 &&
+    } else if (_zLoggedFirstOut && _zDelay >= _zDelayBase + 1920 &&
                now - _zLastUnderrunAt > 3.0) {
-      // v5.0.5：15 秒 → 6 秒。RTF 只要偶尔冒一次 1.1，15 秒的窗口几乎永远等不到，
-      // 垫上去的 20ms 就一路跟到挂断（真机日志里 240ms 卡了 9 分钟）。6 秒足够证明抖动过去了。
-      // 连续 6 秒没断流：说明抖动已经过去了，把多垫的延迟一档一档收回来，
-      // 否则一次预热导致的加长会整通跟着走，用户感知就是"一直在拖"。
-      // v33：门槛从 base+1920（要垫两级才收）改成 base+960（垫一级就收）。
-      // 原来垫了一级 20ms 的，永远达不到 base+40ms 的回落线，这一趟电话就白多 20ms，
-      // 而且断流只要零散来几次，延迟只会一路往上爬、从不回头 —— 这就是
-      // "越打越慢"的根因。
-      // v4.0.40/5.0.2：原来只改 _zDelay 变量，出声后取数逻辑只要"环里够 n 个"就拿，
-      // 已垫高的 buffer 不会被排空，实际延迟并不会降。这里同时登记要真实丢掉的样本数，
-      // 由 popInlineOutput 在安全时从环头丢弃并做淡入，延迟才真的回到 60ms。
-      // v5.0.7：6 秒"零断流" → 3 秒。5.0.6 的 XR 日志里每秒断 2 次，6 秒窗口
-      // 永远等不到，60ms 在 1.8 秒内被顶到 140ms 上限后整通不下来；窗口缩到 3 秒后，
-      // 只要抖动改善一次就能把垫的 20ms 收回去，而不是整通背着 140ms。
-      int pendingAfter = 0;
+      // 连续 3 秒没断流：说明抖动过去了，把多抬的水位收回一档（40ms），
+      // 否则一次预热导致的抬高会整通跟着走，用户感知就是"一直在拖"。
       int underSinceMark = 0;
       @synchronized(self) {
         int minDelay = (_zDelayBase > 0 ? _zDelayBase : RB_MEANVC2_BASE_DELAY);
-        int newDelay = _zDelay - 960;
+        int newDelay = _zDelay - 1920;
         if (newDelay < minDelay) newDelay = minDelay;
-        int diff = _zDelay - newDelay;
         _zDelay = newDelay;
-        if (diff > 0) _zTrimPending += diff;
-        pendingAfter = _zTrimPending;
+        _zTrimPending = 0; // ASRC 自己会把水位读到新目标，不需要丢样本，也不需要重置相位
         underSinceMark = _zUnderrunEvents - _zUnderrunMark;
         _zUnderrunMark = _zUnderrunEvents;
       }
       _zLastUnderrunAt = now;
-      rb_flog(@"inline：3 秒无断流，延迟线收回到 %.0fms（待丢弃 %d 样本，期间断流 %d 次）",
-              _zDelay / 48.0, pendingAfter, underSinceMark);
+      rb_flog(@"inline：3 秒无断流，ASRC 目标水位回落到 %.0fms（期间断流 %d 次，水位 %.0fms）",
+              _zDelay / 48.0, underSinceMark, _zCount / 48.0);
     }
   }
 
@@ -2176,67 +2186,39 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 - (int)popInlineOutput:(int16_t *)dst count:(int)n {
   int got = 0;
   @synchronized(self) {
-    // v5.0.5：重新预缓冲时多攒 _zCushion（60ms）。原来只要攒够 _zDelay+n
-    // 就出声，出声瞬间余量正好是 0 —— 真机日志（5.0.4 / iPhone XR）里 22:55:26.749
-    // 出声之后每 0.4 秒断一次，3 秒内把延迟线从 60ms 顶到 240ms，A 端听到的
-    // "咔咔"就是这一串 60ms 静音。多攒 60ms 之后，同样的抖动只是吃掉余量，
-    // 不会立刻穿仓；余量在连续 3 秒无断流后按 3.3ms/0.5s 平缓还回去（见下）。
+    // ================= v5.0.16：变速消费（ASRC）=================
+    // 前面 5.0.4~5.0.15 的所有版本都在用"丢样本"纠正时钟：延迟线回落时从环头丢
+    // 20ms、积压时再丢 20ms 做修剪。每一次丢都是一次波形硬接，A 端听到的"咔"就是它。
+    // 5.0.14 的 XR 日志把因果钉死了：67.7 秒里 17 次丢帧 + 19 次断流，其中 14 次断流
+    // 都发生在"丢帧后 0.34 秒"（收回 → 余量只剩 120ms → 尖峰吃掉 → 断流 → 又放宽），
+    // 是一个自激的极限环。
     //
-    // v5.0.7：出声门槛不再把 _zCushion 算进去。5.0.6 的 XR 日志证明：门槛 220ms
-    // （140 延迟 + 20 帧 + 60 余量）在 RTF 贴着 1 时是个陷阱 —— 攒够 220ms 就开始取，
-    // 引擎在这 220ms 里只产出约 200ms，于是刚出声又被抽干，形成"每 0.5 秒断一次、
-    // 每次静音 200ms"的自激循环（实测 2.6 分钟断 314 次）。改成只等「延迟线 + 一帧」，
-    // 把每次欠载的静音代价从 220ms 压到 160ms，余量交给 _zCushion 在排空/退还里慢慢调。
-    int need = _zPrimed ? n : (_zDelay + n);
-    if (_zRing && _zCount >= need) {
-      // 延迟线回落：从环头真实丢掉延迟线收掉的样本，再用淡入接上（_zWasUnderrun 分支）。
-      // 每次只丢一档 20ms（不要一口气丢多档，接缝跳变太大）；并且丢完后必须仍剩
-      // 「新延迟线 + 一帧」的余量，否则就把刚垫好的缓冲抽干，下一秒又断流再涨回去，来回抖。
-      if (_zTrimPending > 0) {
-        int drop = _zTrimPending > 960 ? 960 : _zTrimPending;
-        if (_zCount >= drop + _zDelay + n) {
-          _zRead = (_zRead + drop) % _zCap;
-          _zCount -= drop;
-          _zTrimPending -= drop;
-          _zWasUnderrun = YES;
-        }
-      }
-      // 过载恢复后的积压排空：推理变慢时 _pend 会攒到上限，恢复后工作线程以快于实时的
-      // 速度往外吐，环里积压会一路顶到 1 秒并永远留在那儿（延迟只增不减、越打越慢）。
-      // 说出声后若环里积压超过正常水位，就从头部丢一帧并淡入接上（与回落用同一套淡入）。
-      //
-      // v5.0.10：修剪改成「突发感知」。旧阈值是「延迟线 + 一帧 + 余量 + 一帧」，
-      // 而引擎是 120ms 一块突发产出（5760 样本几乎一次推完），每来一块都超过该阈值，
-      // 于是变成"每块丢一帧"：XR 日志（5.0.7）实测 5700~7000 样本/秒 ≈ 6~7 帧/秒，
-      // 每帧一个淡入接缝，这就是 A 端听到的"清晰、频繁的咔咔"。
-      // 新阈值把一整个突发块算进正常水位；回收目标也停在「目标 + 一块突发」，
-      // 不会把刚吐出来的整块又砍掉。说话中（VAD 开）再多容忍一帧，绝不在字中间切。
-      int burstSpan = RB_MEANVC2_BURST_SPAN;
-      int speakPad = (_zGateSm > 0.5) ? RB_FRAME_OUT : 0;
-      if (_zPrimed &&
-          _zCount >= _zDelay + n + _zCushion + burstSpan + speakPad + RB_FRAME_OUT) {
-        int drop = _zCount - (_zDelay + n + burstSpan);
-        if (drop > RB_FRAME_OUT) drop = RB_FRAME_OUT;
-        if (drop > 0) {
-          _zRead = (_zRead + drop) % _zCap;
-          _zCount -= drop;
-          _zOverflowDrops += drop;
-          _zWasUnderrun = YES;
-        }
-      }
+    // 现在换成：消费端按 ±0.8%（≈14 音分，语音里听不出）的可变速率读环，
+    // 水位高读快一点、低读慢一点，用 Catmull-Rom 三次插值保持波形连续。
+    // 这样"时钟偏差"被速率吸收，样本一个不丢、静音一个不填，接缝从此恒为 0。
+    int needFrame = n + (n >> 5) + 8; // 本帧最坏情况要读掉的样本（步长上限约 1.016F）
+    int need = _zPrimed ? needFrame : (_zDelay + needFrame);
+    if (_zRing && _zCount >= need && _zCount >= 3) {
+      double step = rb_asrc_update(&_zAsrc, _zCount, _zDelay, n);
       int r = _zRead;
+      double frac = _zAsrc.frac;
       for (int i = 0; i < n; i++) {
-        float v = _zRing[r];
-        if (++r == _zCap) r = 0;
+        float v = rb_asrc_interp(_zRing, _zCap, r, frac);
         if (v > 0.999f) v = 0.999f;
         if (v < -0.999f) v = -0.999f;
         dst[i] = (int16_t)(v * 32767.0f);
+        frac += step;
+        while (frac >= 1.0) {
+          frac -= 1.0;
+          if (++r == _zCap) r = 0;
+          _zCount--;
+        }
       }
       _zRead = r;
-      _zCount -= n;
+      _zAsrc.frac = frac;
+      if (_zCount < 0) _zCount = 0; // 防御：步长上限已经保证不会读穿，这里只兜底
       got = n;
       // 从断流里恢复：从上一个样本淡入，避免波形硬接造成的"咔哒"。
-      // 断流多、恢复得多，一串咔哒听在耳朵里就是"电流声"。
       // v5.0.5：6ms 线性 → 12ms 升余弦（线性淡入在两端仍有斜率突变，听感偏"啪"）。
       // v5.0.7：12ms → 4ms（192 样本）。Zego 回调一块只有 10ms（480 样本），
       // 12ms 的淡入等于整块都在斜坡上，人声起始被"抹平"，听感是"咕—咔"；
@@ -2254,45 +2236,20 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       }
       _zPrevTail = (float)dst[n - 1] / 32767.0f;
       _zPrimed = YES;
-      // v5.0.5：软余量平缓退还。
-      // 反例：原来（5.0.4 之前）出声瞬间余量就是 0；如果这里改成一次性丢 60ms，
-      // 接缝处又是一声"咔"。所以只在「连续 3 秒没断流」之后慢慢还。
-      // v5.0.10：每次还 320（6.7ms、9 次）→ 每次 960（20ms、3 次）。
-      // 每次退还都要做一次淡入接缝，9 次接缝本身就是"偶发轻咔"的来源；
-      // 3 次更少、退得更快，实测延迟也更快回到 160ms 目标。
-      if (_zCushion > 0 && _zCount >= _zDelay + n + 960) {
-        double nowC = CFAbsoluteTimeGetCurrent();
-        if (_zCushionAt == 0) _zCushionAt = nowC;
-        BOOL quiet = (_zLastUnderrunAt == 0) || (nowC - _zLastUnderrunAt > 3.0);
-        if (quiet && nowC - _zCushionAt > 2.0) {
-          _zCushionAt = nowC;
-          _zRead = (_zRead + 960) % _zCap;
-          _zCount -= 960;
-          _zCushion -= 960;
-          if (_zCushion < 0) _zCushion = 0;
-          _zWasUnderrun = YES; // 用 4ms 升余弦淡入接上，不"咔"
-        }
-      }
       if (!_zLoggedFirstOut) {
         _zLoggedFirstOut = YES;
-        rb_flog(@"inline：开始出变声后的声音（恒定延迟 %.0fms，软余量 %.0fms）",
-                _zDelay / 48.0, _zCushion / 48.0);
+        rb_flog(@"inline：开始出变声后的声音（ASRC 目标水位 %.0fms，变速 ±%.1f%%）",
+                _zDelay / 48.0, _zAsrc.maxRate * 100.0);
       }
     } else {
       _zUnderrun += n;
-      // 关键：起通话头几十毫秒还没攒够预缓冲，是设计内预热，不计断流。
-      // 真正在出声期间欠载才记一次事件，并且只记一次：进入重新预缓冲
-      // （_zPrimed=NO），等攒够新的 _zDelay + n + 余量 再继续，避免每 10ms 回调
-      // 重复计数、延迟线一次通话内被连加到上限。
+      // 关键：起通话头几十毫秒还没攒够水位，是设计内预热，不计断流。
+      // v5.0.16：**不再重新预缓冲**。旧版断流后要把水位重新攒满（260ms）才出声，
+      // 于是一次 20ms 的欠载会被放大成 260ms 的静音洞 —— 那才是最响的一声"咔"。
+      // 现在只要有整帧就立刻续上（上面的 _zPrimed 保持为 YES），静音洞只剩真正缺的那点。
       if (_zPrimed) {
         _zUnderrunEvents++;
-        _zPrimed = NO;
-        // v5.0.7：首次预缓冲补足 60ms 余地，运行中欠载只补 30ms。
-        // 出声门槛已经不含余量（见 need 的注释），余量现在只给"多余就丢"的排空
-        // 逻辑当目标值；补得太多会让排空迟钝、实际延迟变高。
-        _zCushion = (_zUnderrunEvents <= 1) ? RB_MEANVC2_REPRIME_EXTRA
-                                            : (RB_MEANVC2_REPRIME_EXTRA / 2);
-        _zCushionAt = 0; // 余量刚补满：静默 3 秒后才重新开始还
+        _zLastUnderrunAt = CFAbsoluteTimeGetCurrent();
       }
       _zWasUnderrun = YES;
     }
@@ -2992,6 +2949,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
           _zCushion = RB_MEANVC2_REPRIME_EXTRA;
           _zCushionAt = 0;
           _zTrimPending = 0;
+          rb_asrc_reset(&_zAsrc); // v5.0.16：变速状态随延迟线一起复位
           _mv2HealCount++;
         }
         continue;
@@ -3161,9 +3119,14 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   // v33：收尾时把这一通的延迟体检结论打一行，下次真机排查直接看这句，
   // 不用再从几百行 RTF 里算。断流次数多 = 垫子不够；一直在 base+40ms = 抖动长。
   if (_zCallbacks > 0) {
-    rb_flog(@"inline 收尾 回调=%d 次 最终延迟=%.0fms（基准 %.0fms）断流=%d 次 输出增益=%.2f",
+    // v5.0.16：把这一通 ASRC 的表现一并落盘 —— 与旧版"待丢弃/溢丢"对照看，
+    // 这两个量应该恒为 0（一个样本都不丢）才算这条路线走通。
+    rb_flog(@"inline 收尾 回调=%d 次 最终目标水位=%.0fms（基准 %.0fms）断流=%d 次 "
+            @"变速=%.2f~%.2f 贴限=%ld/%ld 水位区间=%.0f~%.0fms 丢帧=%d 溢丢=%d 输出增益=%.2f",
             _zCallbacks, _zDelay / 48.0, _zDelayBase / 48.0, _zUnderrunEvents,
-            _zOutGainSm);
+            _zAsrc.stepMin, _zAsrc.stepMax, _zAsrc.satFrames, _zAsrc.calls,
+            _zAsrc.errMin / 48.0 + _zDelay / 48.0, _zAsrc.errMax / 48.0 + _zDelay / 48.0,
+            _zTrimPending, _zOverflowDrops, _zOutGainSm);
   }
   if (_inline) {
     // 顺序很重要：先把闸门关掉（回调进来会立刻 return），再去撤销 SDK 回调，
