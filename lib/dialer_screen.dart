@@ -13,6 +13,7 @@ import 'pressable.dart';
 import 'records_screen.dart';
 import 'settings_screen.dart';
 import 'voicemail_screen.dart';
+import 'zego_service.dart';
 
 /// 图2 样式的主拨号页面 + 底部五个 Tab
 class DialerScreen extends StatefulWidget {
@@ -73,6 +74,21 @@ class _DialerScreenState extends State<DialerScreen> {
       if (!mounted) return;
       if (last.isEmpty) return;
       setState(() => _input = last);
+      return;
+    }
+    // v5.0.15 诊断版：*801~*807 是 VPIO 对照档开关，不拨出、不写通话记录。
+    // （诊断入口，仅此一版存在；正式版会删掉这几行）
+    if (RegExp(r'^\*80[1-7]$').hasMatch(_input)) {
+      final int want = int.parse(_input.substring(3));
+      final int got = await ZegoService().applyVpioDiag(want);
+      if (!mounted) return;
+      setState(() => _input = '');
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('诊断档 $got 已生效（日志：voice.log）'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
       return;
     }
     final String number = _input;

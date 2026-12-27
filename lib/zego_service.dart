@@ -933,8 +933,11 @@ class ZegoService {
             .setVoiceChangerParam(ZegoVoiceChangerParam(0.0));
       } catch (_) {}
       final double gain = Globals.speakerOn ? 1.5 : 1.0;
-      final bool ok = await RbVoice.instance.vpioStart(playGain: gain, agc: true);
-      RbVoice.instance.logf('VPIO 启动=${ok ? "成功" : "失败"} 播放增益=$gain 免提=${Globals.speakerOn}');
+      // v5.0.15 诊断档 7 需要关 AGC（AGC 会在弱信号时把底噪推上来，听着像"沙沙+咔"）
+      final bool agc = Globals.vpioDiagProfile != 7;
+      final bool ok = await RbVoice.instance.vpioStart(playGain: gain, agc: agc);
+      RbVoice.instance.logf(
+          'VPIO 启动=${ok ? "成功" : "失败"} 播放增益=$gain 免提=${Globals.speakerOn} 诊断档=${Globals.vpioDiagProfile}');
       _vpioCapture = ok;
       _customCapture = ok;
       _inlineCapture = false;
@@ -1010,6 +1013,19 @@ class ZegoService {
         '免提 ${on ? "开" : "关"} 原生=${ok ? "ok" : "failed"} 路由=$route';
     RbVoice.instance.logf(msg);
     debugPrint('[Audio] $msg');
+  }
+
+  /// v5.0.15 诊断版：切换 VPIO 对照档位（拨号码 *801~*807 进来）。
+  /// 返回实际生效档位；渐变/限幅/重复帧立刻生效，IO 缓冲与旁路/AGC 下一通生效。
+  Future<int> applyVpioDiag(int profile) async {
+    int ok = 1;
+    try {
+      ok = await RbVoice.instance.vpioDiag(profile);
+    } catch (_) {}
+    Globals.vpioDiagProfile = ok;
+    final String note = <int>[4, 5, 7].contains(ok) ? '（下一通通话生效）' : '（立刻生效）';
+    RbVoice.instance.logf('诊断档切换 → $ok $note');
+    return ok;
   }
 
   /// 开/关耳返：B 端一边听对方，一边听自己变声后的效果

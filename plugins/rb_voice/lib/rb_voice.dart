@@ -88,6 +88,18 @@ class RbVoice {
     }
   }
 
+  /// v5.0.15 诊断版：切换 VPIO 真机对照档位（1~7），返回实际生效档位。
+  /// 1 基线 / 2 关渐变 / 3 关限幅 / 4 IO20ms / 5 旁路语音处理 / 6 断流重复帧 / 7 关AGC
+  Future<int> vpioDiag(int profile) async {
+    try {
+      final int? r = await _channel
+          .invokeMethod<int>('vpioDiag', <String, dynamic>{'profile': profile});
+      return r ?? 1;
+    } catch (_) {
+      return 1;
+    }
+  }
+
   Future<void> _hook() async {
     if (_hooked) return;
     _hooked = true;

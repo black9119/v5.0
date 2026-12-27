@@ -300,6 +300,35 @@ static int rb_perm_int(void) {
   /// v5.0.5：渲染断流平滑用（上一帧最后一个输出样本 / 上一帧是否整帧静音）
   float _vpioLastOut;
   BOOL _vpioWasSilent;
+
+  // ---- v5.0.15 诊断版：渲染链路计数 + 可切换开关 ----
+  int _vpioDiagFadeFrames;      // 断流渐变帧数（0=关渐变），默认 240（5ms@48k）
+  BOOL _vpioDiagLimit;          // 软限幅开关，默认开
+  BOOL _vpioDiagRepeat;         // 断流时用上一帧尾部衰减代替渐变到零，默认关
+  int _vpioDiagZeroRun;         // 当前连续全零帧数
+  int _vpioDiagZeroRunMax;      // 本次通话最长连续全零帧数
+  BOOL _vpioDiagInZero;         // 是否处在连续全零段内
+  long _vpioDiagZeroRuns;       // 断流段数（连续全零算一段）
+  long _vpioDiagZeroFrames;     // 累计全零帧数
+  long _vpioDiagJumpCount;      // 接缝跳变次数（首样本与上帧末样本差 > 0.25）
+  long _vpioDiagHugeJump;       // 接缝跳变 > 0.6 的次数（听着像"啪"）
+  double _vpioDiagLastCbAt;     // 上次渲染回调时刻
+  double _vpioDiagGapMaxMs;
+  double _vpioDiagGapMinMs;
+  double _vpioDiagGapSumMs;
+  long _vpioDiagGapN;
+  long _vpioDiagFrames;         // 累计渲染帧数
+  float _vpioDiagPeak;          // 渲染峰值（0~1）
+  long _vpioDiagRenOddFrame;    // 渲染回调帧数 != 480 的次数
+  long _vpioDiagCapOddFrame;    // 采集回调帧数 != 480 的次数
+  double _vpioDiagCapGapMaxMs;  // 采集回调最大间隔
+  double _vpioDiagCapLastAt;
+  float _vpioDiagLastFrame[1024]; // 上一帧非静音输出（断流重复帧用）
+  int _vpioDiagLastFrameN;
+  // 启动时生效的两档
+  double _vpioDiagIoSeconds;
+  BOOL _vpioDiagBypassVp;
+  int _vpioDiagProfile;
 }
 
 + (void)registerWithRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
@@ -314,6 +343,13 @@ static int rb_perm_int(void) {
   instance->_nsLevel = 1;
   instance->_engLock = [[NSRecursiveLock alloc] init];
   instance->_vpioPlayGain = 1.0f;
+  // v5.0.15 诊断版：默认值等价 v5.0.14 行为（profile 1），不影响正常通话
+  instance->_vpioDiagProfile = 1;
+  instance->_vpioDiagFadeFrames = 240;   // 5ms @48k
+  instance->_vpioDiagLimit = YES;
+  instance->_vpioDiagRepeat = NO;
+  instance->_vpioDiagIoSeconds = 0.01;
+  instance->_vpioDiagBypassVp = NO;
   // 推理必须跑在性能核：默认 QoS 的串行队列在 A12 上会被调度到能效核，
   // 真机日志里单块 24~35ms、峰值 330ms，RTF 直接 1.3~1.7。
   dispatch_queue_attr_t workAttr = dispatch_queue_attr_make_with_qos_class(
@@ -538,6 +574,9 @@ static int rb_perm_int(void) {
       };
       [eng setAGCEnabled:agc];
       if (st->_speakerOn) [eng setSpeaker:YES];
+      // v5.0.15 诊断：这两档只在启动时生效（IO 缓冲时长 / 旁路系统语音处理）
+      eng.ioBufferSeconds = st->_vpioDiagIoSeconds;
+      eng.bypassVoiceProcessing = st->_vpioDiagBypassVp;
       NSError *e = nil;
       BOOL ok = [eng start:&e];
       if (!ok) {
@@ -555,10 +594,32 @@ static int rb_perm_int(void) {
       st->_vpioLastOut = 0.0f;
       st->_vpioWasSilent = NO;
       st->_vpioCapBytes = 0;
+      // v5.0.15 诊断计数清零（每通电话重新统计）
+      st->_vpioDiagZeroRun = 0;
+      st->_vpioDiagZeroRunMax = 0;
+      st->_vpioDiagInZero = NO;
+      st->_vpioDiagZeroRuns = 0;
+      st->_vpioDiagZeroFrames = 0;
+      st->_vpioDiagJumpCount = 0;
+      st->_vpioDiagHugeJump = 0;
+      st->_vpioDiagLastCbAt = 0.0;
+      st->_vpioDiagGapMaxMs = 0.0;
+      st->_vpioDiagGapMinMs = 0.0;
+      st->_vpioDiagGapSumMs = 0.0;
+      st->_vpioDiagGapN = 0;
+      st->_vpioDiagFrames = 0;
+      st->_vpioDiagPeak = 0.0f;
+      st->_vpioDiagRenOddFrame = 0;
+      st->_vpioDiagCapOddFrame = 0;
+      st->_vpioDiagCapGapMaxMs = 0.0;
+      st->_vpioDiagCapLastAt = 0.0;
+      st->_vpioDiagLastFrameN = 0;
       st->_running = YES; // 让会话看门狗维持 PlayAndRecord
       [st startSessionWatch];
-      rb_flog(@"vpioStart ok 采样率=%.0f 增益=%.2f AGC=%d 路由=%@",
-              eng.sampleRate, gain, agc ? 1 : 0, [st routeDescription]);
+      rb_flog(@"vpioStart ok 采样率=%.0f 增益=%.2f AGC=%d 路由=%@ 诊断档=%d IO=%.0fms 旁路VP=%d",
+              eng.sampleRate, gain, agc ? 1 : 0, [st routeDescription],
+              st->_vpioDiagProfile, st->_vpioDiagIoSeconds * 1000.0,
+              st->_vpioDiagBypassVp ? 1 : 0);
       dispatch_async(dispatch_get_main_queue(), ^{ result(@(1)); });
     });
   } else if ([call.method isEqualToString:@"vpioStop"]) {
@@ -579,6 +640,41 @@ static int rb_perm_int(void) {
     _vpioPlayGain = g;
     rb_flog(@"vpio 播放增益=%.2f", g);
     result(nil);
+  } else if ([call.method isEqualToString:@"vpioDiag"]) {
+    // v5.0.15 诊断版：真机对照实验开关。Dart 侧拨 *80x 调到这里。
+    //  1 = 基线（= v5.0.14：渐变 5ms / 限幅开 / IO 10ms / 不旁路）
+    //  2 = 关断流渐变（裸输出，验证渐变本身是否在制造"咔"）
+    //  3 = 关软限幅（验证增益 1.5 时削波是不是元凶）
+    //  4 = IO 20ms（下次通话生效，验证欠载）
+    //  5 = 旁路系统语音处理（下次通话生效，只在听筒下测，验证 AEC/NLP 音乐噪声）
+    //  6 = 断流用上一帧衰减代替硬静音
+    //  7 = 关 AGC（下次通话生效）
+    int profile = 1;
+    if ([call.arguments isKindOfClass:[NSDictionary class]]) {
+      NSNumber *p = ((NSDictionary *)call.arguments)[@"profile"];
+      if ([p isKindOfClass:[NSNumber class]]) profile = p.intValue;
+    }
+    if (profile < 1 || profile > 7) profile = 1;
+    _vpioDiagProfile = profile;
+    // 先全部回到基线，再按档位覆盖
+    _vpioDiagFadeFrames = 240;
+    _vpioDiagLimit = YES;
+    _vpioDiagRepeat = NO;
+    _vpioDiagIoSeconds = 0.01;
+    _vpioDiagBypassVp = NO;
+    switch (profile) {
+      case 2: _vpioDiagFadeFrames = 0; break;
+      case 3: _vpioDiagLimit = NO; break;
+      case 4: _vpioDiagIoSeconds = 0.02; break;
+      case 5: _vpioDiagBypassVp = YES; break;
+      case 6: _vpioDiagRepeat = YES; break;
+      default: break;
+    }
+    rb_flog(@"诊断档=%d 渐变=%d帧 限幅=%d 重复帧=%d IO=%.0fms 旁路VP=%d（IO/旁路在下一通生效）",
+            profile, _vpioDiagFadeFrames, _vpioDiagLimit ? 1 : 0,
+            _vpioDiagRepeat ? 1 : 0, _vpioDiagIoSeconds * 1000.0,
+            _vpioDiagBypassVp ? 1 : 0);
+    result(@(profile));
   } else if ([call.method isEqualToString:@"vpioInfo"]) {
     result(@{@"running": @(_vpioOn), @"sampleRate": @(_vpio ? _vpio.sampleRate : 0),
              @"capCallbacks": @(_vpioCapCallbacks), @"renCallbacks": @(_vpioRenCallbacks),
@@ -1088,6 +1184,14 @@ static int rb_perm_int(void) {
 /// 跑在 VPIO 实时线程，只做拷贝和一次 objc_msgSend，不阻塞、不等待。
 - (void)vpioHandleCapture:(const float *)pcm frames:(UInt32)frames {
   if (!_vpioOn || frames == 0) return;
+  // v5.0.15 诊断：采集回调帧长异常 / 回调间隔抖动
+  if (frames != 480) _vpioDiagCapOddFrame++;
+  double cnow = CFAbsoluteTimeGetCurrent();
+  if (_vpioDiagCapLastAt > 0.0) {
+    double gap = (cnow - _vpioDiagCapLastAt) * 1000.0;
+    if (gap > _vpioDiagCapGapMaxMs) _vpioDiagCapGapMaxMs = gap;
+  }
+  _vpioDiagCapLastAt = cnow;
   id engine = rb_zego_engine();
   if (!engine) return;
   if ((int)frames > _vpioCap16Cap) {
@@ -1125,6 +1229,20 @@ static int rb_perm_int(void) {
 /// 这份 PCM 同时就是 VPIO 内部 AEC 的参考信号。跑在实时线程。
 - (void)vpioHandleRender:(float *)pcm frames:(UInt32)frames {
   if (!_vpioOn || !pcm || frames == 0) return;
+
+  // ---- v5.0.15 诊断：渲染回调节拍 / 帧长（实时线程，只做整数与浮点加减）----
+  double cbNow = CFAbsoluteTimeGetCurrent();
+  if (_vpioDiagLastCbAt > 0.0) {
+    double gap = (cbNow - _vpioDiagLastCbAt) * 1000.0;
+    if (gap > _vpioDiagGapMaxMs) _vpioDiagGapMaxMs = gap;
+    if (_vpioDiagGapMinMs <= 0.0 || gap < _vpioDiagGapMinMs) _vpioDiagGapMinMs = gap;
+    _vpioDiagGapSumMs += gap;
+    _vpioDiagGapN++;
+  }
+  _vpioDiagLastCbAt = cbNow;
+  if (frames != 480) _vpioDiagRenOddFrame++;
+  _vpioDiagFrames += (long)frames;
+
   if ((int)frames > _vpioRen16Cap) {
     int16_t *p = (int16_t *)realloc(_vpioRen16, (size_t)frames * sizeof(int16_t));
     if (!p) return;
@@ -1153,29 +1271,70 @@ static int rb_perm_int(void) {
     float o = v * _vpioPlayGain;
     // 软限幅（0.8 以下线性，以上 tanh 平滑压到 0.98），避免硬削波产生谐波喂回 AEC
     float a = o < 0.0f ? -o : o;
-    if (a > 0.8f) {
+    if (_vpioDiagLimit && a > 0.8f) {
       float lim = 0.8f + 0.18f * tanhf((a - 0.8f) / 0.18f);
       o = o < 0.0f ? -lim : lim;
     }
+    if (o > 1.0f) o = 1.0f;
+    if (o < -1.0f) o = -1.0f;
     pcm[i] = o;
+    float ao = o < 0.0f ? -o : o;
+    if (ao > _vpioDiagPeak) _vpioDiagPeak = ao;
   }
+
+  // ---- v5.0.15 诊断：接缝跳变（有声→有声之间的突变，听起来就是"啪"）----
+  if (!silent) {
+    if (!_vpioWasSilent) {
+      float d = pcm[0] - _vpioLastOut;
+      if (d > 0.25f || d < -0.25f) {
+        _vpioDiagJumpCount++;
+        if (d > 0.6f || d < -0.6f) _vpioDiagHugeJump++;
+      }
+    }
+  }
+
+  // ---- v5.0.15 诊断：连续全零（断流）段统计 ----
+  if (fetched && silent) {
+    if (!_vpioDiagInZero) {
+      _vpioDiagInZero = YES;
+      _vpioDiagZeroRuns++;
+    }
+    _vpioDiagZeroRun += (int)frames;
+    if (_vpioDiagZeroRun > _vpioDiagZeroRunMax) _vpioDiagZeroRunMax = _vpioDiagZeroRun;
+    _vpioDiagZeroFrames += (long)frames;
+  } else {
+    _vpioDiagInZero = NO;
+    _vpioDiagZeroRun = 0;
+  }
+
   // v5.0.5：A 端渲染断流平滑（A 端听到的"咔"有一半出在这里）。
   // Zego 的 fetchCustomAudioRenderPCMData 在缓冲空时给一整帧全零，
   // 直接输出就是「有声 → 硬跳 0」，这个方波边沿每出现一次就是一声"咔"；
   // 恢复时再从 0 硬跳到波形，又是一声"啪"。这里做 5ms 余弦出/入渐变。
-  const UInt32 fadeN = frames < 240 ? frames : 240; // 5ms @48k
+  // v5.0.15：渐变长度可调（_vpioDiagFadeFrames=0 即关掉，回到 5.0.5 之前的裸输出）。
+  UInt32 fadeN = (UInt32)(_vpioDiagFadeFrames > 0 ? _vpioDiagFadeFrames : 0);
+  if (fadeN > frames) fadeN = frames;
   if (fetched && silent) {
-    float tail = _vpioLastOut;
-    for (UInt32 i = 0; i < fadeN; i++) {
-      float a = 0.5f + 0.5f * cosf((float)M_PI * (float)(i + 1) / (float)fadeN);
-      pcm[i] = tail * a;
+    if (_vpioDiagRepeat && _vpioDiagLastFrameN == (int)frames) {
+      // 模式 6：断流时重复上一帧并线性衰减，避免整帧硬静音
+      for (UInt32 i = 0; i < frames; i++) {
+        float a = 1.0f - (float)(i + 1) / (float)frames;
+        pcm[i] = _vpioDiagLastFrame[i] * a;
+      }
+      _vpioLastOut = pcm[frames - 1];
+    } else {
+      float tail = _vpioLastOut;
+      for (UInt32 i = 0; i < fadeN; i++) {
+        float a = 0.5f + 0.5f * cosf((float)M_PI * (float)(i + 1) / (float)fadeN);
+        pcm[i] = tail * a;
+      }
+      for (UInt32 i = fadeN; i < frames; i++) pcm[i] = 0.0f;
+      _vpioLastOut = 0.0f;
     }
-    for (UInt32 i = fadeN; i < frames; i++) pcm[i] = 0.0f;
-    _vpioLastOut = 0.0f;
     _vpioWasSilent = YES;
     _vpioRenZero++;
   } else {
-    if (_vpioWasSilent) {
+    if (_vpioWasSilent && fadeN > 0) {
       // 从断流里回来：5ms 余弦淡入
       for (UInt32 i = 0; i < fadeN; i++) {
         float a = 0.5f - 0.5f * cosf((float)M_PI * (float)i / (float)fadeN);
@@ -1184,6 +1343,13 @@ static int rb_perm_int(void) {
     }
     _vpioLastOut = pcm[frames - 1];
     _vpioWasSilent = NO;
+    // 记下这一帧真实输出，供模式 6 复用
+    if (frames <= 1024) {
+      memcpy(_vpioDiagLastFrame, pcm, (size_t)frames * sizeof(float));
+      _vpioDiagLastFrameN = (int)frames;
+    } else {
+      _vpioDiagLastFrameN = 0;
+    }
   }
   [self vpioStatsTick];
 }
@@ -1299,9 +1465,22 @@ static int rb_perm_int(void) {
   if (!_running) return;
   if (_vpioStatsDue && _vpioOn) {
     _vpioStatsDue = NO;
+    double gapAvg = _vpioDiagGapN > 0 ? _vpioDiagGapSumMs / (double)_vpioDiagGapN : 0.0;
     rb_flog(@"VPIO 健康 采集回调=%ld 帧 渲染回调=%ld 帧 渲染静音=%ld 增益=%.2f 采样率=%.0f",
             _vpioCapCallbacks, _vpioRenCallbacks, _vpioRenZero, _vpioSnapGain,
             _vpio ? _vpio.sampleRate : 0.0);
+    // v5.0.15 诊断行：断流形态 / 接缝跳变 / 回调抖动 / 帧长异常 / 峰值
+    rb_flog(@"[VpioDiag] 档=%d 渲染帧=%ld 断流=%ld段 最长断流=%.0fms 全零帧=%ld 断流率=%.1f%%",
+            _vpioDiagProfile, _vpioDiagFrames, _vpioDiagZeroRuns,
+            _vpioDiagZeroRunMax * 1000.0 / (_vpio ? _vpio.sampleRate : 48000.0),
+            _vpioDiagZeroFrames,
+            _vpioDiagFrames > 0 ? 100.0 * (double)_vpioDiagZeroFrames / (double)_vpioDiagFrames : 0.0);
+    rb_flog(@"[VpioDiag] 接缝跳变=%ld 巨跳=%ld 峰值=%.2f 渲染帧长异常=%ld 采集帧长异常=%ld",
+            _vpioDiagJumpCount, _vpioDiagHugeJump, _vpioDiagPeak,
+            _vpioDiagRenOddFrame, _vpioDiagCapOddFrame);
+    rb_flog(@"[VpioDiag] 渲染回调间隔 min=%.1f avg=%.1f max=%.1fms 采集最大间隔=%.1fms 渐变=%d帧 限幅=%d 重复帧=%d",
+            _vpioDiagGapMinMs, gapAvg, _vpioDiagGapMaxMs, _vpioDiagCapGapMaxMs,
+            _vpioDiagFadeFrames, _vpioDiagLimit ? 1 : 0, _vpioDiagRepeat ? 1 : 0);
   }
   AVAudioSession *session = [AVAudioSession sharedInstance];
   BOOL ok = [session.category isEqualToString:AVAudioSessionCategoryPlayAndRecord];

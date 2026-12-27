@@ -42,6 +42,13 @@ typedef void (^RbVpioRenderBlock)(float *pcm, UInt32 frames);
 @property (nonatomic, copy) RbVpioCaptureBlock captureBlock; // 采集（已过 AEC）
 @property (nonatomic, copy) RbVpioRenderBlock renderBlock;    // 播放（远端音频）
 
+/// v5.0.15 诊断：IO 缓冲时长（秒）。启动时读取，默认 0.01（10ms）。
+/// 5/10/20ms 三档用来验证"是不是欠载导致的咔咔"。
+@property (nonatomic, assign) double ioBufferSeconds;
+/// v5.0.15 诊断：旁路系统语音处理（AEC/NS/NLP）。启动时读取，默认 NO。
+/// 旁路后 AEC 失效，只能在听筒（免提关）下测，否则必啸叫。
+@property (nonatomic, assign) BOOL bypassVoiceProcessing;
+
 /// 创建并启动 VPIO AudioUnit。返回 NO 表示失败（error 带原因）。
 - (BOOL)start:(NSError **)error;
 

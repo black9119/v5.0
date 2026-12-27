@@ -81,6 +81,8 @@ static OSStatus rb_vpio_input_cb(void *inRefCon,
   if (self) {
     _sampleRate = 48000.0;
     _agcEnabled = YES;
+    _ioBufferSeconds = 0.01;        // 与 v5.0.14 一致
+    _bypassVoiceProcessing = NO;    // 与 v5.0.14 一致
     _capBuf = (float *)calloc(kRbVpioMaxFrames, sizeof(float));
     _capList = (AudioBufferList *)calloc(1, sizeof(AudioBufferList) + sizeof(AudioBuffer));
     if (_capList) {
@@ -132,7 +134,11 @@ static OSStatus rb_vpio_input_cb(void *inRefCon,
                  error:&se];
   if (se) NSLog(@"[RbVpio] setCategory 失败: %@", se.localizedDescription);
   [session setPreferredSampleRate:48000.0 error:nil];
-  [session setPreferredIOBufferDuration:0.01 error:nil];
+  // v5.0.15 诊断：IO 缓冲时长可配（默认 0.01=10ms）。20ms 用来验证欠载类咔咔。
+  double ioDur = _ioBufferSeconds > 0.0 ? _ioBufferSeconds : 0.01;
+  if (ioDur < 0.005) ioDur = 0.005;
+  if (ioDur > 0.04) ioDur = 0.04;
+  [session setPreferredIOBufferDuration:ioDur error:nil];
   [session setActive:YES error:&se];
   if (se) {
     NSLog(@"[RbVpio] setActive 失败: %@", se.localizedDescription);
@@ -210,6 +216,22 @@ static OSStatus rb_vpio_input_cb(void *inRefCon,
   UInt32 enable = _agcEnabled ? 1 : 0;
   AudioUnitSetProperty(_au, kAUVoiceIOProperty_VoiceProcessingEnableAGC,
                        kAudioUnitScope_Global, 0, &enable, sizeof(enable));
+
+  // 5.1) v5.0.15 诊断：可选旁路系统语音处理（AEC/NS/NLP）。
+  // kAUVoiceIOProperty_BypassVoiceProcessing = 2100（iOS 13+）。这里故意用数字，
+  // 避免旧 SDK 没有该枚举导致编译失败；设置失败只记日志，不影响通话。
+  if (_bypassVoiceProcessing) {
+    UInt32 bypass = 1;
+    OSStatus bst = AudioUnitSetProperty(_au, (AudioUnitPropertyID)2100,
+                                        kAudioUnitScope_Global, 0, &bypass, sizeof(bypass));
+    NSLog(@"[RbVpio] 旁路语音处理 设置结果=%d（0 表示成功；非 0 表示本机不支持）", (int)bst);
+    // 旁路后 AGC 无意义，除非调用方显式要
+    if (!_agcEnabled) {
+      UInt32 zero = 0;
+      AudioUnitSetProperty(_au, kAUVoiceIOProperty_VoiceProcessingEnableAGC,
+                           kAudioUnitScope_Global, 0, &zero, sizeof(zero));
+    }
+  }
 
   // 6) 回调
   AURenderCallbackStruct renderCb;

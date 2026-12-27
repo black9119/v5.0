@@ -267,6 +267,11 @@ class Globals {
   /// 避免「呼叫中就点了免提，对方一接通又被 startPublish 强制打回听筒」。
   static bool speakerOn = false;
 
+  /// v5.0.15 诊断版：VPIO 真机对照档位（拨 *801 ~ *807 切换，只在 A 端通话时才有意义）。
+  /// 1 基线（= v5.0.14）/ 2 关断流渐变 / 3 关软限幅 / 4 IO 20ms（下通生效）
+  /// 5 旁路系统语音处理（下通生效，仅听筒）/ 6 断流用上一帧衰减 / 7 关 AGC（下通生效）
+  static int vpioDiagProfile = 1;
+
   /// 是否启用系统 VPIO（VoiceProcessingIO）。
   ///
   /// 关：Zego 自己的播放正常出声，但没有硬件回声消除；
