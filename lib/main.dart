@@ -8,7 +8,7 @@ import 'dialer_screen.dart';
 import 'globals.dart';
 import 'package:rb_voice/rb_voice.dart';
 
-const String kBuildTag = 'v5018+19'; // v5.0.18：之前一直写死 v5014+15，日志误判版本
+const String kBuildTag = 'v5019+20'; // v5.0.19：B 端新增 ID 线路面板（AppID+AppSign 双端同步切换）+ 音色选择弹层重做
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();

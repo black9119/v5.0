@@ -26,4 +26,4 @@ iOS 仿系统电话（Flutter）。UI 与基础业务代码沿用 4.0（4.0.38�
 
 ## 构建
 - `.github/workflows/build-ios.yml`（Manual Build Unsigned IPA iOS12）：GitHub Actions 手动触发，产出无签名 IPA。
-- App 版本：`pubspec.yaml` `version: 5.0.0+1`，`lib/main.dart` `kBuildTag = 'v500+1'`。
+- App 版本：`pubspec.yaml` `version: 5.0.19+20`，`lib/main.dart` `kBuildTag = 'v500+1'`。
