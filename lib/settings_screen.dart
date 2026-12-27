@@ -2,6 +2,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
 import 'b_call_screen.dart';
+import 'demo_console.dart';
 import 'globals.dart';
 import 'pressable.dart';
 
@@ -73,6 +74,40 @@ class _SettingsScreenState extends State<SettingsScreen> {
             'B',
             'B 端（控制方）',
             '常驻接听页等待来电，可接听、挂断、变声与发指令',
+          ),
+          const SizedBox(height: 12),
+          Pressable(
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(builder: (BuildContext c) => const DemoConsole()),
+            ),
+            pressedScale: 0.98,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+              decoration: BoxDecoration(
+                color: _card,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Row(
+                children: <Widget>[
+                  const Icon(CupertinoIcons.slider_horizontal_3,
+                      color: _blue, size: 18),
+                  const SizedBox(width: 8),
+                  const Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text('本机控制台（变声 / 指令 / 线路）',
+                            style: TextStyle(color: Colors.black, fontSize: 14)),
+                        SizedBox(height: 2),
+                        Text('A 端单机演示：本机变声外放、全双工或按住说话',
+                            style: TextStyle(color: _grey, fontSize: 11.5)),
+                      ],
+                    ),
+                  ),
+                  const Icon(CupertinoIcons.chevron_right, color: _grey, size: 16),
+                ],
+              ),
+            ),
           ),
           const SizedBox(height: 22),
           const Text(

@@ -285,6 +285,41 @@ class Globals {
 
   /// 耳返音量（0~1.5）
   static double sidetoneVolume = 0.6;
+
+  // ======== 单机演示（XR 作 A 端：本机变声 + 本机外放，语音不再往返）=======
+  /// A 端单机演示：不等 B 端接听，自己「接通」，变声结果只在本机外放。
+  static bool demoLocal = false;
+
+  /// 全双工（边说边外放）/ 按住说话（半双工，只有按住时才外放）。
+  static bool fullDuplex = true;
+
+  /// 本机监听音量 0~1.5（就是外放出去那一路的增益）。
+  static double monitorVolume = 1.0;
+
+  /// 按住说话时是否正按着（运行态，不持久化）
+  static bool holdTalking = false;
+
+  static const String _kDemoLocal = 'demo_local';
+  static const String _kFullDuplex = 'demo_full_duplex';
+  static const String _kMonitorVolume = 'demo_monitor_volume';
+
+  static Future<void> saveDemoLocal(bool v) async {
+    demoLocal = v;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kDemoLocal, v);
+  }
+
+  static Future<void> saveFullDuplex(bool v) async {
+    fullDuplex = v;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kFullDuplex, v);
+  }
+
+  static Future<void> saveMonitorVolume(double v) async {
+    monitorVolume = v.clamp(0.0, 1.5).toDouble();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(_kMonitorVolume, monitorVolume);
+  }
   /// MeanVC2 输出增益覆盖：0 = 模型默认（1.0）。
   /// 真机上调音量走这个，改完立刻生效，不用重编。
   static double meanvc2Gain = 0.0;
@@ -336,6 +371,10 @@ class Globals {
     currentPort = prefs.getString(_kPort) ?? '副号';
     if (!ports.contains(currentPort)) currentPort = '副号';
     voiceModel = prefs.getString(_kVoiceModel) ?? '';
+    // 单机演示（XR 作 A 端）相关开关
+    demoLocal = prefs.getBool(_kDemoLocal) ?? false;
+    fullDuplex = prefs.getBool(_kFullDuplex) ?? true;
+    monitorVolume = (prefs.getDouble(_kMonitorVolume) ?? 1.0).clamp(0.0, 1.5).toDouble();
     // 变声预设 / 我的基频 / 微调 / 降噪
     presetId = prefs.getString(_kPresetId) ?? 'off';
     // 一次性迁移到 MeanVC2：首次启动（或从旧版本升级）给默认明星音色。

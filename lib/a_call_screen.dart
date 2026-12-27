@@ -133,6 +133,13 @@ class _ACallScreenState extends State<ACallScreen> {
         'number': widget.number,
         'attribution': _attribution,
       });
+      if (Globals.demoLocal) {
+        // 单机演示（XR 作 A 端）：不等 B 端应答，自己「接通」。
+        // 变声结果只在本机外放，不再上下行传语音。
+        await Future<void>.delayed(const Duration(milliseconds: 700));
+        if (_ended) return;
+        _onSignal(<String, dynamic>{'type': 'accept'});
+      }
     } catch (e) {
       // 登录/发信号失败以前会变成未捕获异常，界面永远停在「正在呼叫…」，
       // 除了杀 App 没有别的出路。这里直接收场并给一声忙音。
@@ -243,10 +250,34 @@ class _ACallScreenState extends State<ACallScreen> {
       } catch (_) {}
       if (_ended) return;
       unawaited(_zego.startPublish()); // 对方接听：推自己的麦克风流
-      unawaited(_zego.send(<String, dynamic>{'type': 'start_timer'}));
+      if (!Globals.demoLocal) {
+        unawaited(_zego.send(<String, dynamic>{'type': 'start_timer'}));
+      } else {
+        // 单机演示：没有对端，码表由本机自己走
+        unawaited(_startLocalDemoAudio());
+      }
       unawaited(Globals.updateCallRecord(widget.recordId, answered: true));
     } catch (e) {
       debugPrint('[A] 接听后启动通话失败: $e');
+    }
+  }
+
+  /// 单机演示的外放链路：外放路由 + 本机监听（听自己变声后的声音）。
+  ///
+  /// 全双工：直接从接通那一刻起常开监听，边说边外放；
+  /// 按住说话：先不开，由「本机控制台」的按住按钮门控（松手就静音，没有尾音回环）。
+  Future<void> _startLocalDemoAudio() async {
+    try {
+      await _zego.setSpeaker(true);
+      Globals.speakerOn = true;
+      if (Globals.fullDuplex) {
+        await _zego.setSidetone(true, volume: Globals.monitorVolume);
+      }
+      RbVoice.instance.logf(
+          '单机演示：外放已开 监听=${Globals.fullDuplex ? "全双工(常开)" : "按住说话"} 音量=${Globals.monitorVolume}');
+      if (mounted) setState(() {});
+    } catch (e) {
+      RbVoice.instance.logf('单机演示：外放启动失败 $e');
     }
   }
 

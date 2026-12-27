@@ -8,7 +8,7 @@ import 'dialer_screen.dart';
 import 'globals.dart';
 import 'package:rb_voice/rb_voice.dart';
 
-const String kBuildTag = 'v5020+21'; // v5.0.20：运营商来电/第三方通话检测（CXCallObserver + 会话中断）→ 主动收尾并告知对端
+const String kBuildTag = 'v5021+22'; // v5.0.21：单机演示（XR 作 A 端）全双工外放 + 本机控制台（变声/指令/线路）
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
