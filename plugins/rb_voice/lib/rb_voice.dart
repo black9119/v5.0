@@ -25,6 +25,12 @@ class RbVoice {
   /// 后 8.6 分钟已经完全没变声，用户是靠"听着不对"猜出来的。
   void Function(String reason)? onVoiceFallback;
 
+  /// v5.0.20：第三方通话事件（运营商来电/接通/挂断、音频会话被中断/恢复）。
+  /// kind 取值：carrierIncoming / carrierAnswered / carrierOutgoing / carrierEnded /
+  /// sessionInterrupted / sessionResumed。我们不是 CallKit 通话，系统不会给我们发
+  /// "被保持"，只会直接掐掉会话，所以来电必须自己判、自己收尾。
+  void Function(Map<String, dynamic> ev)? onCallEvent;
+
   bool _hooked = false;
   Future<bool>? _warming;
 
@@ -110,6 +116,11 @@ class RbVoice {
       } else if (call.method == 'voiceFallback') {
         final Object? arg = call.arguments;
         if (arg is String && arg.isNotEmpty) onVoiceFallback?.call(arg);
+      } else if (call.method == 'callEvent') {
+        final Object? arg = call.arguments;
+        if (arg is Map) {
+          onCallEvent?.call(Map<String, dynamic>.from(arg));
+        }
       }
       return null;
     });
