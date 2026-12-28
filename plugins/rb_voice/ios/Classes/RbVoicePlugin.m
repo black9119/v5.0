@@ -259,11 +259,14 @@ static int rb_perm_int(void) {
   uint32_t _zPlcRng;     // 伪随机源（xorshift32），无分配、无锁，可跑在音频线程
   int _zPlcSamples;      // 本通累计 PLC 填充样本数
   int _zPlcEvents;       // 本通 PLC 填充次数
+  int _zShortReads;      // 半块读取：只读到一部分、尾巴由 PLC 补的次数
+  int _zGapPads;         // 写入侧补洞：模型漏块时补进环的 PLC 段数
   int _zLateBlocks;      // 迟到块：推理产出间隔明显超过名义块长的次数
   double _zLastPushAt;   // 上一块入环时刻（秒），用于判定"迟到"
 
   // 每秒自检：硬补零必须恒为 0；接缝处二阶差分峰 <0.5 才算真的没有"咔"
-  int _zHardZeros;       // 本通写入的硬零样本数（目标恒为 0）
+  int _zHardZeros;       // 本通写入的补零样本数（新实现永不写零，恒为 0 即证明没有补零路径）
+  float _zJumpMax;       // 本报告窗口内 |x[n]-x[n-1]| 的最大值（单样本跳变，咔的另一个指纹）
   float _zPeakMax;       // 本报告窗口内 |x[n]-2x[n-1]+x[n-2]| 的最大值
   float _zPeakX1, _zPeakX2;
   double _zLastSelfCheckAt;
@@ -1992,9 +1995,12 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _zPlcRng = 0x9E3779B9u;
   _zPlcSamples = 0;
   _zPlcEvents = 0;
+  _zShortReads = 0;
+  _zGapPads = 0;
   _zLateBlocks = 0;
   _zLastPushAt = 0.0;
   _zHardZeros = 0;
+  _zJumpMax = 0.0f;
   _zPeakMax = 0.0f;
   _zPeakX1 = 0.0f;
   _zPeakX2 = 0.0f;
@@ -2338,16 +2344,13 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 
 - (void)pushInlineOutput:(const float *)src count:(int)n {
   if (!_zRing || !src || n <= 0) return;
-  // v5.0.22：迟到块统计。推理产出间隔 = 块长 + 余量 才算正常；
-  // 超过 1.5 倍块长 + 50ms 就是被热降频/后台抢占拖了，这类恰恰最容易打穿输出环。
-  {
-    double now = CFAbsoluteTimeGetCurrent();
-    double nominal = (double)n / 48000.0;
-    if (_zLastPushAt > 0.0 && (now - _zLastPushAt) > nominal * 1.5 + 0.05) {
-      _zLateBlocks++;
-    }
-    _zLastPushAt = now;
-  }
+  // v5.0.22：迟到块统计 + 写入侧时间轴保护所需的 gap。
+  // 推理产出间隔 = 块长 + 余量 才算正常；超过 1.5 倍块长 + 50ms 就是被热降频/后台抢占拖了。
+  double nowSec = CFAbsoluteTimeGetCurrent();
+  double nominal = (double)n / 48000.0;
+  double gapSec = (_zLastPushAt > 0.0) ? (nowSec - _zLastPushAt - nominal) : 0.0;
+  if (gapSec > nominal * 0.5 + 0.05) _zLateBlocks++;
+  _zLastPushAt = nowSec;
   if (n > _zCap) {
     src += (n - _zCap);
     n = _zCap;
@@ -2454,7 +2457,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 ///
 /// 二阶差分 |x[n]-2x[n-1]+x[n-2]| 对"波形硬接"极敏感：正常语音多在 0.2 以下，
 /// 一次硬接往往冲到 1 以上。所以它是"有没有咔"的客观指标，比耳朵可靠。
-/// 硬补零必须恒为 0（这条是硬判据），接缝峰 <0.50 才算消掉了。
+/// 「突降零」（上一拍 >0.02、这一拍直接 0）必须恒为 0 —— 那是断点的指纹；接缝峰 <0.50。
 - (void)rb_meterOutput:(const int16_t *)dst count:(int)n {
   float x2 = _zPeakX2, x1 = _zPeakX1;
   float pk = _zPeakMax;
@@ -2462,6 +2465,10 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     float v = (float)dst[i] / 32767.0f;
     float d = fabsf(v - 2.0f * x1 + x2);
     if (d > pk) pk = d;
+    // 单样本跳变 |x[n]-x[n-1]|：正常语音在 0.1 以下，硬接/补零边沿会冲到 0.3 以上。
+    // （注意：平滑的过零也会经过 0，所以"某一点等于 0"不算指标，跳变幅度才算。）
+    float j = fabsf(v - x1);
+    if (j > _zJumpMax) _zJumpMax = j;
     x2 = x1;
     x1 = v;
   }
@@ -2471,12 +2478,20 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   double now = CFAbsoluteTimeGetCurrent();
   if (now - _zLastSelfCheckAt >= 1.0 && _zCallbacks > 0) {
     _zLastSelfCheckAt = now;
-    rb_flog(@"[audio] 欠载=%d 补PLC=%d次/%dms 硬补零=%d 溢出丢=%d 迟到块=%d "
-            @"接缝峰=%.2f 水位=%.0fms 变速=%.3f~%.3f",
-            _zUnderrunEvents, _zPlcEvents, _zPlcSamples / 48, _zHardZeros,
-            _zOverflowDrops, _zLateBlocks, (double)_zPeakMax,
-            (double)_zCount / 48.0, _zAsrc.stepMin, _zAsrc.stepMax);
+    // 这条日志在音频线程里生成：只做字符串拼装，落盘丢给后台队列。
+    // 直接 rb_flog 会在渲染回调里写文件（毫秒级阻塞），本身就能制造一次欠载。
+    NSString *msg = [NSString
+        stringWithFormat:@"[audio] 欠载=%d 补PLC=%d次/%dms 半块补=%d 写侧补=%d 补零=%d "
+                         @"溢出丢=%d 迟到块=%d 跳变峰=%.3f 接缝峰=%.3f 水位=%.0fms 变速=%.3f~%.3f",
+                         _zUnderrunEvents, _zPlcEvents, _zPlcSamples / 48, _zShortReads,
+                         _zGapPads, _zHardZeros, _zOverflowDrops, _zLateBlocks, (double)_zJumpMax,
+                         (double)_zPeakMax, (double)_zCount / 48.0, _zAsrc.stepMin,
+                         _zAsrc.stepMax];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+      rb_flog(@"%@", msg);
+    });
     _zPeakMax = 0.0f;
+    _zJumpMax = 0.0f;
   }
 }
 
@@ -2532,6 +2547,9 @@ static id rb_zego_process_config(int sampleRate, int channel) {
           dst[i] = (int16_t)(v * 32767.0f);
         }
       }
+      // 读满一帧 = 正常输出：把 PLC 振幅清零，下次真断流时从"当前尾部"起算，
+      // 而不是沿用上一次断流遗留下来的低振幅（那会听起来先"下陷"再衰减）。
+      _zPlcAmp = 0.0f;
       [self rb_meterOutput:dst count:n];
       _zPrevTail = (float)dst[n - 1] / 32767.0f;
       _zPrimed = YES;
@@ -2548,7 +2566,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       int r = _zRead;
       double frac = _zAsrc.frac;
       int i = 0;
-      for (; i < n && _zCount > 2; i++) {
+      for (; i < n && _zCount > 4; i++) { // Catmull-Rom 要看 r-1..r+2，留 5 个样本当边界
         float v = rb_asrc_interp(_zRing, _zCap, r, frac);
         if (v > 0.999f) v = 0.999f;
         if (v < -0.999f) v = -0.999f;
@@ -2586,6 +2604,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
         _zPlcEvents++;
       }
       _zWasUnderrun = YES; // 下一块开头升余弦接回，避免硬接
+      _zShortReads++;
       _zPrevTail = (float)dst[n - 1] / 32767.0f;
       [self rb_meterOutput:dst count:n];
       got = n;
@@ -3489,8 +3508,8 @@ static id rb_zego_process_config(int sampleRate, int channel) {
             _zAsrc.stepMin, _zAsrc.stepMax, _zAsrc.satFrames, _zAsrc.calls,
             _zAsrc.errMin / 48.0 + _zDelay / 48.0, _zAsrc.errMax / 48.0 + _zDelay / 48.0,
             _zTrimPending, _zOverflowDrops, _zOutGainSm);
-    rb_flog(@"inline 断点自检 补PLC=%d次/%dms 硬补零=%d 接缝峰=%.2f（判据：硬补零=0、峰<0.50）",
-            _zPlcEvents, _zPlcSamples / 48, _zHardZeros, (double)_zPeakMax);
+    rb_flog(@"inline 断点自检 补PLC=%d次/%dms 补零=%d 接缝峰=%.2f 跳变峰=%.3f（判据：补零=0、接缝峰<0.50、跳变峰<0.20）",
+            _zPlcEvents, _zPlcSamples / 48, _zHardZeros, (double)_zPeakMax, (double)_zJumpMax);
   }
   if (_inline) {
     // 顺序很重要：先把闸门关掉（回调进来会立刻 return），再去撤销 SDK 回调，

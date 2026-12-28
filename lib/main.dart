@@ -8,7 +8,7 @@ import 'dialer_screen.dart';
 import 'globals.dart';
 import 'package:rb_voice/rb_voice.dart';
 
-const String kBuildTag = 'v5022+23'; // v5.0.22：断点治理 —— 断流改 PLC（不再补零）、迟到块部分读取 + PLC 补尾、每秒 [audio] 自检
+const String kBuildTag = 'v5023+24'; // v5.0.22：断点治理 —— 断流改 PLC（不再补零）、迟到块部分读取 + PLC 补尾、每秒 [audio] 自检
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();

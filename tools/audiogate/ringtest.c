@@ -31,46 +31,21 @@ typedef struct {
   float plcAmp, plcNoise;
   uint32_t plcRng;
   int plcSamples, plcEvents;
-  int hardZeros;
+  int hardZeros; float jumpMax;
   // 计量
   float peakMax, x1, x2;
   // 统计
   int underrunEvents, shortReads;
   double lastPushAt;
   int lateBlocks;
+  int mode;   // 0=新 1=旧，仅用于调试打印
+  int gapPads;
+  float hist[16]; int histN; int branch; long b1, b2, b3;
 } Ring;
 
 static void ring_init(Ring *r) {
   memset(r, 0, sizeof(*r));
   r->plcRng = 0x9E3779B9u;
-}
-
-static void push(Ring *r, const float *src, int n, double now) {
-  double nominal = (double)n / SR;
-  if (r->lastPushAt > 0 && (now - r->lastPushAt) > nominal * 1.5 + 0.05) r->lateBlocks++;
-  r->lastPushAt = now;
-  if (n > RING_CAP) { src += n - RING_CAP; n = RING_CAP; }
-  if (r->count + n > RING_CAP) {
-    int drop = r->count + n - RING_CAP;
-    r->read = (r->read + drop) % RING_CAP;
-    r->count -= drop;
-  }
-  int w = (r->read + r->count) % RING_CAP;
-  for (int i = 0; i < n; i++) {
-    r->ring[w] = src[i];
-    if (++w == RING_CAP) w = 0;
-  }
-  r->count += n;
-}
-
-static void meter(Ring *r, const int16_t *dst, int n) {
-  for (int i = 0; i < n; i++) {
-    float v = (float)dst[i] / 32767.0f;
-    float d = fabsf(v - 2.0f * r->x1 + r->x2);
-    if (d > r->peakMax) r->peakMax = d;
-    r->x2 = r->x1;
-    r->x1 = v;
-  }
 }
 
 static void plc_fill(Ring *r, int16_t *dst, int from, int n, float ampSeed) {
@@ -91,6 +66,40 @@ static void plc_fill(Ring *r, int16_t *dst, int from, int n, float ampSeed) {
   r->plcNoise = nz;
   r->plcRng = rng;
 }
+
+static void push(Ring *r, const float *src, int n, double now) {
+  double nominal = (double)n / SR;
+  double gap = (r->lastPushAt > 0) ? (now - r->lastPushAt - nominal) : 0.0;
+  if (gap > nominal * 0.5 + 0.05) r->lateBlocks++;
+  r->lastPushAt = now;
+  if (n > RING_CAP) { src += n - RING_CAP; n = RING_CAP; }
+  if (r->count + n > RING_CAP) {
+    int drop = r->count + n - RING_CAP;
+    r->read = (r->read + drop) % RING_CAP;
+    r->count -= drop;
+  }
+  int w = (r->read + r->count) % RING_CAP;
+  for (int i = 0; i < n; i++) {
+    r->ring[w] = src[i];
+    if (++w == RING_CAP) w = 0;
+  }
+  r->count += n;
+}
+
+static void meter(Ring *r, const int16_t *dst, int n) {
+  for (int i = 0; i < n; i++) {
+    float v = (float)dst[i] / 32767.0f;
+    float d = fabsf(v - 2.0f * r->x1 + r->x2);
+    if (d > r->peakMax) r->peakMax = d;
+    // 单样本跳变：正常语音 <0.1，硬接/补零边沿会 >0.3。
+    // 注意不能用"某点等于 0"当指标 —— 平滑过零也会经过 0，那是误报。
+    float j = fabsf(v - r->x1);
+    if (j > r->jumpMax) r->jumpMax = j;
+    r->x2 = r->x1;
+    r->x1 = v;
+  }
+}
+
 
 /* 新：部分读取 + PLC 补尾（对应 v5.0.22） */
 static void pop_new(Ring *r, int16_t *dst, int n) {
@@ -117,13 +126,15 @@ static void pop_new(Ring *r, int16_t *dst, int n) {
       }
     }
     r->prevTail = (float)dst[n - 1] / 32767.0f;
-    r->plcAmp = 0.0f;
+    r->branch = 1; r->b1++;
+    r->plcAmp = 0.0f;   // 读满一帧 = 正常输出，PLC 振幅归零（下次从当前尾部起算）
     r->primed = 1;
     meter(r, dst, n);
   } else if (r->primed && r->count >= 240) {
+    r->branch = 2; r->b2++;
     r->shortReads++;
     int rd = r->read, i = 0;
-    for (; i < n && r->count > 2; i++) {
+    for (; i < n && r->count > 4; i++) {
       float v = r->ring[rd];
       dst[i] = (int16_t)(v * 32767.0f);
       if (++rd == RING_CAP) rd = 0;
@@ -137,6 +148,7 @@ static void pop_new(Ring *r, int16_t *dst, int n) {
     r->prevTail = (float)dst[n - 1] / 32767.0f;
     meter(r, dst, n);
   } else {
+    r->branch = 3; r->b3++;
     r->underrunEvents++;
     if (r->plcAmp <= 0.0f && r->prevTail != 0.0f) r->plcAmp = r->prevTail;
     plc_fill(r, dst, 0, n, r->plcAmp);
@@ -201,65 +213,111 @@ static float voice_sample(double t) {
   return (float)(0.55 * env * (sin(2 * M_PI * 220 * t) + 0.4 * sin(2 * M_PI * 440 * t)));
 }
 
-/* 三个场景：mild=常见抖动；bad=推理偶发慢 60~120ms；stall=热降频/GC 300~400ms 卡顿 */
-typedef struct { const char *name; double base; double jitterMax; double stallEvery; double stallMs; } Scenario;
+/* 场景：mild=常见抖动；bad=推理偶发慢 60~120ms；stall=热降频/GC 350ms 卡顿；
+   burst=推理赶工一次吐 3 块（积压突发）；gap=整块丢失（模拟推理失败那一块） */
+typedef struct {
+  const char *name;
+  double jitterMax;     // 每块完成时间上叠加 0~jitterMax 的抖动
+  double stallEvery;    // 每 stallEvery 秒
+  double stallMs;       // 该时刻的一块额外迟到
+  int burst;            // 每 5 秒一次"赶工三连发"
+  int gap;              // 每 9 秒丢一块（生产端直接跳过）
+} Scenario;
 
-static void run(const Scenario *sc, int mode) {
+typedef struct {
+  long holeRuns, holeMs, maxHole, shortReads, plcMs, underruns;
+  float peak; float jumpMax;
+} Stat;
+
+static void run(const Scenario *sc, int mode, int seed, double dur, Stat *out) {
   Ring r; ring_init(&r);
-  int16_t out[PULL];
-  long samples = 0, holeSamples = 0, holeRuns = 0, maxHole = 0, run = 0;
-  double total2nd = 0; float peak = 0;
+  int16_t out16[PULL];
+  r.mode = mode;
+  long samples = 0, holeSamples = 0, runlen = 0;
+  float peak = 0;
   int k = 0;
-  srand(11);
-  for (double t = -0.30; t < 60.0; t += (double)PULL / SR) {
+  srand(seed);
+  for (double t = -0.30; t < dur; t += (double)PULL / SR) {
     while (1) {
       double done = (double)k * (double)BLOCK / SR;
       double u = (double)rand() / RAND_MAX;
-      // 常驻抖动（推理余量波动）
       done += u * sc->jitterMax;
-      // 卡顿：每 stallEvery 秒有一块严重迟到
       if (sc->stallEvery > 0) {
         long slot = (long)(done / sc->stallEvery);
         double frac = done - (double)slot * sc->stallEvery;
         if (frac < (double)BLOCK / SR && slot % 7 == 3) done += sc->stallMs / 1000.0;
       }
-      if (done > t || k * BLOCK >= (int)(60.0 * SR)) break;
+      if (done > t || k * BLOCK >= (int)(dur * SR)) break;
       float blk[BLOCK];
       for (int i = 0; i < BLOCK; i++) blk[i] = voice_sample((double)(k * BLOCK + i) / SR);
       push(&r, blk, BLOCK, done);
       k++;
+      // 突发：隔 5 秒把接下来两块也立刻推出来（模拟推理追帧）
+      if (sc->burst && k % 42 == 0) {
+        for (int b = 0; b < 2; b++) {
+          for (int i = 0; i < BLOCK; i++) blk[i] = voice_sample((double)(k * BLOCK + i) / SR);
+          push(&r, blk, BLOCK, done);
+          k++;
+        }
+      }
+      // 丢块：直接跳过一块的量（推理失败 → 时间轴前进但不产出）
+      if (sc->gap && (int)(done / 9.0) != (int)((done - 0.001) / 9.0)) {
+        k++;
+      }
     }
     if (t < 0) continue;
-    int dump = getenv("DUMP") != NULL;
-    if (mode == 0) pop_new(&r, out, PULL); else pop_old(&r, out, PULL);
-    if (dump && sc->stallEvery > 0 && t > 11.0 && t < 13.0) {
-      for (int i = 0; i < PULL; i++)
-        fprintf(stderr, "%d,%.6f\n", mode, (double)out[i] / 32767.0);
-    }
+    if (mode == 0) pop_new(&r, out16, PULL); else pop_old(&r, out16, PULL);
     for (int i = 0; i < PULL; i++) {
-      if (out[i] == 0) { run++; holeSamples++; } else {
-        if (run >= 48) { holeRuns++; if (run > maxHole) maxHole = run; }
-        run = 0;
+      if (out16[i] == 0) { runlen++; holeSamples++; } else {
+        if (runlen >= 48) { out->holeRuns++; if (runlen > out->maxHole) out->maxHole = runlen; }
+        runlen = 0;
       }
       samples++;
     }
-    if (run >= 48) { holeRuns++; if (run > maxHole) maxHole = run; }
+    if (runlen >= 48) { out->holeRuns++; if (runlen > out->maxHole) out->maxHole = runlen; }
     if (r.peakMax > peak) peak = r.peakMax;
   }
-  printf("%-6s %-20s 静音洞=%ld 段 总长=%ldms 最长=%0.1fms 接缝峰=%.3f 整块断流=%d 半块补=%d PLC=%dms\n",
-         mode == 0 ? "NEW" : "OLD", sc->name, holeRuns, holeSamples / 48,
-         (double)maxHole / 48.0, (double)peak, r.underrunEvents, r.shortReads,
-         (int)(r.plcSamples / 48));
+  out->holeMs = holeSamples / 48;
+  out->plcMs = r.plcSamples / 48;
+  if (r.jumpMax > out->jumpMax) out->jumpMax = r.jumpMax;
+  out->shortReads = r.shortReads;
+  out->plcMs = r.plcSamples / 48;
+  out->underruns = r.underrunEvents;
+  out->peak = peak;
 }
 
-int main(void) {
-  Scenario cases[3] = {
-    {"mild 抖动",   0.0,  0.015, 0.0,  0.0},
-    {"bad 慢块",    0.0,  0.090, 0.0,  0.0},
-    {"stall 卡顿",  0.0,  0.020, 4.0, 350.0},
+int main(int argc, char **argv) {
+  double dur = (argc > 1) ? atof(argv[1]) : 60.0;
+  Scenario cases[5] = {
+      {"mild 抖动", 0.015, 0, 0, 0, 0},
+      {"bad 慢块", 0.090, 0, 0, 0, 0},
+      {"stall 卡顿", 0.020, 4.0, 350.0, 0, 0},
+      {"burst 突发", 0.030, 0, 0, 1, 0},
+      {"gap 丢块", 0.010, 0, 0, 0, 1},
   };
-  for (int c = 0; c < 3; c++) {
-    for (int m = 0; m < 2; m++) run(&cases[c], m);
+  printf("每场景 8 个种子 x %.0fs，取最差值\n", dur);
+  printf("%-10s %-4s %-8s %-9s %-9s %-8s %-8s %-7s\n",
+         "场景", "写法", "静音洞段", "最长洞ms", "跳变峰", "半块补", "PLC ms", "接缝峰");
+  for (int c = 0; c < 5; c++) {
+    for (int m = 0; m < 2; m++) {
+      Stat worst; memset(&worst, 0, sizeof(worst));
+      long sumHoles = 0;
+      for (int seed = 1; seed <= 8; seed++) {
+        Stat s1; memset(&s1, 0, sizeof(s1));
+        run(&cases[c], m, seed, dur, &s1);
+        sumHoles += s1.holeRuns;
+        if (s1.maxHole > worst.maxHole) worst.maxHole = s1.maxHole;
+        if (s1.jumpMax > worst.jumpMax) worst.jumpMax = s1.jumpMax;
+        if (s1.peak > worst.peak) worst.peak = s1.peak;
+        worst.plcMs = s1.plcMs;
+        worst.shortReads += s1.shortReads;
+        worst.underruns += s1.underruns;
+      }
+      printf("%-10s %-4s %-8ld %-9.1f %-9.3f %-8ld %-8ld %.3f\n",
+             cases[c].name, m == 0 ? "NEW" : "OLD", sumHoles,
+             (double)worst.maxHole / 48.0, (double)worst.jumpMax,
+             worst.shortReads / 8, worst.plcMs, (double)worst.peak);
+    }
     printf("\n");
   }
   return 0;
