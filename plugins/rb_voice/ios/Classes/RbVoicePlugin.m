@@ -4,6 +4,7 @@
 #import "rb_wsola.h"
 #import "rb_ns.h"
 #import "rb_asrc.h"
+#import "rb_sidecar.h"
 #import "RbVpioEngine.h"
 
 #import <AVFoundation/AVFoundation.h>
@@ -12,6 +13,7 @@
 #import <mach/mach.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <string.h>
 #include <math.h>
 #include <unistd.h>
 
@@ -738,6 +740,29 @@ static int rb_perm_int(void) {
     result(@{@"running": @(_vpioOn), @"sampleRate": @(_vpio ? _vpio.sampleRate : 0),
              @"capCallbacks": @(_vpioCapCallbacks), @"renCallbacks": @(_vpioRenCallbacks),
              @"renZero": @(_vpioRenZero)});
+  } else if ([call.method isEqualToString:@"sidecarStart"]) {
+    // B 端：把采集 PCM 旁路到同 WiFi 的 PC 变声服务器（LSV1 UDP，与 pc-server 6.0 同协议）
+    NSString *ip = @"";
+    NSNumber *port = nil;
+    if ([call.arguments isKindOfClass:[NSDictionary class]]) {
+      NSDictionary *a = (NSDictionary *)call.arguments;
+      ip = a[@"ip"] ? [a[@"ip"] description] : @"";
+      port = a[@"port"];
+    }
+    int rc = rb_sidecar_start(ip.UTF8String, port ? port.intValue : 0);
+    rb_flog(@"本地变声服务器：连接 %@:%d → %@", ip, port ? port.intValue : 0,
+            rc == 0 ? @"已启动" : [NSString stringWithFormat:@"失败(%d)", rc]);
+    result(@(rc));
+  } else if ([call.method isEqualToString:@"sidecarStop"]) {
+    rb_sidecar_stop();
+    rb_flog(@"本地变声服务器：已停止");
+    result(nil);
+  } else if ([call.method isEqualToString:@"sidecarStatus"]) {
+    long tx = 0, rx = 0, drop = 0;
+    int bufMs = 0;
+    rb_sidecar_stats(&tx, &rx, &drop, &bufMs);
+    result(@{@"active": @(rb_sidecar_active() ? 1 : 0), @"tx": @(tx), @"rx": @(rx),
+             @"drop": @(drop), @"bufMs": @(bufMs)});
   } else if ([call.method isEqualToString:@"setGain"]) {
     // 真机上调音量用：不用重编，Dart 侧 RbVoice.setGain 直接生效。
     // 合法区间与 UI / Dart 持久化一致（0.6~2.4），超界忽略。
@@ -1446,6 +1471,18 @@ static UIWindow *rb_prox_key_window(void) {
 /// 跑在 VPIO 实时线程，只做拷贝和一次 objc_msgSend，不阻塞、不等待。
 - (void)vpioHandleCapture:(const float *)pcm frames:(UInt32)frames {
   if (!_vpioOn || frames == 0) return;
+
+  // v6.1：B 端本地服务器变声旁路。
+  // 采集帧先按 LSV1 发给同 WiFi 的 PC，PC 变声后回传；取回变声帧再走下面的
+  // int16 转换送 Zego 上行。缓冲没攒够就送静音，绝不阻塞这个实时线程。
+  static float scFrame[2048];
+  if (rb_sidecar_active() && frames <= 2048) {
+    rb_sidecar_push(pcm, (int)frames);
+    memset(scFrame, 0, (size_t)frames * sizeof(float));
+    rb_sidecar_pull(scFrame, (int)frames);   // 取不到就是静音帧
+    pcm = scFrame;
+  }
+
   // v5.0.15 诊断：采集回调帧长异常 / 回调间隔抖动
   if (frames != 480) _vpioDiagCapOddFrame++;
   double cnow = CFAbsoluteTimeGetCurrent();

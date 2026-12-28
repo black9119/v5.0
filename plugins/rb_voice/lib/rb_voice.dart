@@ -324,6 +324,41 @@ class RbVoice {
     }
   }
 
+  // ---------------- v6.1：B 端本地服务器变声旁路 ----------------
+  //
+  // 采集 PCM 按 LSV1 发给同 WiFi 的 PC（pc-server 6.0），变声后的 PCM 回传，
+  // 再走 Zego 自定义采集上行。开启期间端侧 MeanVC2 不要同时跑（会变两次声）。
+
+  /// 返回 0 = 已启动；-1 参数错 / -2 socket 失败 / -3 线程失败
+  Future<int> sidecarStart(String ip, int port) async {
+    try {
+      final int? rc = await _channel.invokeMethod<int>(
+        'sidecarStart',
+        <String, dynamic>{'ip': ip, 'port': port},
+      );
+      return rc ?? -1;
+    } catch (_) {
+      return -1;
+    }
+  }
+
+  Future<void> sidecarStop() async {
+    try {
+      await _channel.invokeMethod<void>('sidecarStop');
+    } catch (_) {}
+  }
+
+  /// active / tx / rx / drop / bufMs
+  Future<Map<dynamic, dynamic>> sidecarStatus() async {
+    try {
+      final Map<dynamic, dynamic>? m =
+          await _channel.invokeMethod<Map<dynamic, dynamic>>('sidecarStatus');
+      return m ?? <dynamic, dynamic>{};
+    } catch (_) {
+      return <dynamic, dynamic>{};
+    }
+  }
+
   Future<void> stop() async {
     try {
       await _channel.invokeMethod<void>('stop');

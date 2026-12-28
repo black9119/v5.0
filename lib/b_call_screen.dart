@@ -43,6 +43,13 @@ class _BCallScreenState extends State<BCallScreen> {
   int _seconds = 0;
   Timer? _timer;
   Timer? _mirrorTimer;
+
+  // ---- v6.1：本地变声服务器（PC 变声旁路）----
+  final TextEditingController _scIpCtrl = TextEditingController(text: '192.168.1.100');
+  final TextEditingController _scPortCtrl = TextEditingController(text: '9500');
+  bool _scOn = false;
+  String _scInfo = '未连接';
+  Timer? _scTimer;
   int _callToken = 0;
   bool _accepting = false;
   bool _finishing = false;
@@ -699,6 +706,8 @@ class _BCallScreenState extends State<BCallScreen> {
     unawaited(RbVoice.instance.setProximity(on: false)); // v5.0.18：退出页面兜底还原屏幕
     _timer?.cancel();
     _mirrorTimer?.cancel();
+    _scTimer?.cancel();
+    unawaited(RbVoice.instance.sidecarStop());
     AudioManager().stop();
     _zego.stopPublish();
     _zego.onSignalReceived = null;
@@ -897,11 +906,147 @@ class _BCallScreenState extends State<BCallScreen> {
     );
   }
 
+  // ---------------- v6.1：本地变声服务器（PC 变声） ----------------
+
+  Future<void> _toggleSidecar() async {
+    if (_scOn) {
+      await RbVoice.instance.sidecarStop();
+      _scTimer?.cancel();
+      _scTimer = null;
+      if (!mounted) return;
+      setState(() {
+        _scOn = false;
+        _scInfo = '已断开';
+      });
+      RbVoice.instance.logf('本地变声服务器：已断开');
+      return;
+    }
+    final String ip = _scIpCtrl.text.trim();
+    final int port = int.tryParse(_scPortCtrl.text.trim()) ?? 0;
+    if (ip.isEmpty || port <= 0) {
+      setState(() => _scInfo = 'IP 或端口不合法');
+      return;
+    }
+    final int rc = await RbVoice.instance.sidecarStart(ip, port);
+    if (!mounted) return;
+    setState(() {
+      _scOn = rc == 0;
+      _scInfo = rc == 0 ? '已连接 $ip:$port，等待回包…' : '连接失败（$rc）';
+    });
+    RbVoice.instance.logf('本地变声服务器：$ip:$port rc=$rc');
+    if (rc != 0) return;
+    _scTimer?.cancel();
+    _scTimer = Timer.periodic(const Duration(seconds: 1), (Timer t) async {
+      final Map<dynamic, dynamic> s = await RbVoice.instance.sidecarStatus();
+      if (!mounted || !_scOn) {
+        t.cancel();
+        return;
+      }
+      setState(() {
+        final int drop = (s['drop'] ?? 0) as int;
+        _scInfo = '发 ${s['tx'] ?? 0} / 收 ${s['rx'] ?? 0} / 缓冲 ${s['bufMs'] ?? 0}ms'
+            '${drop > 0 ? ' / 丢 $drop' : ''}';
+      });
+    });
+  }
+
+  Widget _scField(TextEditingController c, String hint) {
+    return TextField(
+      controller: c,
+      keyboardType: TextInputType.number,
+      style: const TextStyle(color: Colors.white, fontSize: 14),
+      decoration: InputDecoration(
+        hintText: hint,
+        hintStyle: const TextStyle(color: Color(0x66FFFFFF), fontSize: 12),
+        isDense: true,
+        contentPadding:
+            const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+        filled: true,
+        fillColor: const Color(0x22FFFFFF),
+        border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(8),
+            borderSide: BorderSide.none),
+      ),
+    );
+  }
+
+  Widget _buildSidecarPanel() {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: GlassPanel(
+        tint: const Color(0x16FFFFFF),
+        blur: 28,
+        radius: const BorderRadius.all(Radius.circular(14)),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              const Text(
+                '本地变声服务器（电脑变声）',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Colors.white, fontSize: 15),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                '本机只采原声，变声交给同 WiFi 的电脑（PC 上跑 server.js）',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Color(0x99FFFFFF), fontSize: 11),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: <Widget>[
+                  Expanded(
+                      flex: 5,
+                      child: _scField(_scIpCtrl, '电脑 IP，如 192.168.1.23')),
+                  const SizedBox(width: 8),
+                  Expanded(flex: 2, child: _scField(_scPortCtrl, '9500')),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Pressable(
+                onTap: _toggleSidecar,
+                pressedScale: 0.96,
+                child: Container(
+                  height: 40,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: _scOn
+                        ? const Color(0xFF3A3A3C)
+                        : const Color(0xFF0A84FF),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    _scOn ? '断开服务器' : '连接服务器',
+                    style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                _scInfo,
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: _scOn ? const Color(0xFF32D74B) : const Color(0x99FFFFFF),
+                  fontSize: 11,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildPanel() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
         _buildVoiceCommandPanel(),
+        _buildSidecarPanel(),
         _buildIdPanel(),
       ],
     );
