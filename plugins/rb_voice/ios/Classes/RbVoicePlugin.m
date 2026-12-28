@@ -260,7 +260,8 @@ static int rb_perm_int(void) {
   int _zPlcSamples;      // 本通累计 PLC 填充样本数
   int _zPlcEvents;       // 本通 PLC 填充次数
   int _zShortReads;      // 半块读取：只读到一部分、尾巴由 PLC 补的次数
-  int _zGapPads;         // 写入侧补洞：模型漏块时补进环的 PLC 段数
+  int _zGapPads;         // 预留：写入侧补洞曾是候选方案，仿真证明"迟到块"被误补会让时轴拉长
+                         // 、跳变峰反而升到 1.31，已停用。日志里恒 0 即证明这条路径没被走进。
   int _zLateBlocks;      // 迟到块：推理产出间隔明显超过名义块长的次数
   double _zLastPushAt;   // 上一块入环时刻（秒），用于判定"迟到"
 
