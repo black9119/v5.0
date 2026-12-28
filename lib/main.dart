@@ -8,7 +8,7 @@ import 'dialer_screen.dart';
 import 'globals.dart';
 import 'package:rb_voice/rb_voice.dart';
 
-const String kBuildTag = 'v5021+22'; // v5.0.21：单机演示（XR 作 A 端）全双工外放 + 本机控制台（变声/指令/线路）
+const String kBuildTag = 'v5022+23'; // v5.0.22：断点治理 —— 断流改 PLC（不再补零）、迟到块部分读取 + PLC 补尾、每秒 [audio] 自检
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();

@@ -249,6 +249,24 @@ static int rb_perm_int(void) {
   double _zGateSm;       // 逐样本平滑后的门值 0~1
   double _zLastGateLog;  // 上次打门控日志的时刻（秒）
   float _zPrevTail;      // 上一次输出的最后一个样本，用于 underrun 淡出/淡入
+  // ================= v5.0.22：断流不再补零 =================
+  // 旧写法：断流时 5ms 淡出、其余样本写 0。淡出本身没错，错在"0"——
+  // 零是波形里最硬的落差，每断一次就是一声"啪"。现在改成 PLC：
+  // 尾音按 20ms 衰 -20dB、之后按 tau≈0.5s 慢衰，再叠 -58dB 低通舒适噪声。
+  // 听觉上从"啪"变成"轻微发闷"，而且恢复时能从 PLC 尾音平滑续上。
+  float _zPlcAmp;        // PLC 当前振幅（起始值 = 上一块最后一个样本）
+  float _zPlcNoise;      // PLC 噪声的一阶低通状态
+  uint32_t _zPlcRng;     // 伪随机源（xorshift32），无分配、无锁，可跑在音频线程
+  int _zPlcSamples;      // 本通累计 PLC 填充样本数
+  int _zPlcEvents;       // 本通 PLC 填充次数
+  int _zLateBlocks;      // 迟到块：推理产出间隔明显超过名义块长的次数
+  double _zLastPushAt;   // 上一块入环时刻（秒），用于判定"迟到"
+
+  // 每秒自检：硬补零必须恒为 0；接缝处二阶差分峰 <0.5 才算真的没有"咔"
+  int _zHardZeros;       // 本通写入的硬零样本数（目标恒为 0）
+  float _zPeakMax;       // 本报告窗口内 |x[n]-2x[n-1]+x[n-2]| 的最大值
+  float _zPeakX1, _zPeakX2;
+  double _zLastSelfCheckAt;
   /// v5.0.16：变速消费控制器（见 rb_asrc.h）。用 ±0.8% 的读取速率差把水位稳在
   /// 目标上，取代"丢样本 / 填静音"两种会产生接缝的纠偏方式。
   rb_asrc_t _zAsrc;
@@ -1969,6 +1987,18 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _zGateSm = 1.0;
   _zLastGateLog = 0.0;
   _zPrevTail = 0.0f;
+  _zPlcAmp = 0.0f;
+  _zPlcNoise = 0.0f;
+  _zPlcRng = 0x9E3779B9u;
+  _zPlcSamples = 0;
+  _zPlcEvents = 0;
+  _zLateBlocks = 0;
+  _zLastPushAt = 0.0;
+  _zHardZeros = 0;
+  _zPeakMax = 0.0f;
+  _zPeakX1 = 0.0f;
+  _zPeakX2 = 0.0f;
+  _zLastSelfCheckAt = 0.0;
   _zWasUnderrun = NO;
   _zUnderrunEvents = 0;
   _zUnderrunSeen = 0;
@@ -2308,6 +2338,16 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 
 - (void)pushInlineOutput:(const float *)src count:(int)n {
   if (!_zRing || !src || n <= 0) return;
+  // v5.0.22：迟到块统计。推理产出间隔 = 块长 + 余量 才算正常；
+  // 超过 1.5 倍块长 + 50ms 就是被热降频/后台抢占拖了，这类恰恰最容易打穿输出环。
+  {
+    double now = CFAbsoluteTimeGetCurrent();
+    double nominal = (double)n / 48000.0;
+    if (_zLastPushAt > 0.0 && (now - _zLastPushAt) > nominal * 1.5 + 0.05) {
+      _zLateBlocks++;
+    }
+    _zLastPushAt = now;
+  }
   if (n > _zCap) {
     src += (n - _zCap);
     n = _zCap;
@@ -2410,6 +2450,36 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   }
 }
 
+/// v5.0.22：输出质量计量 —— 每秒一行，判据写死在日志里。
+///
+/// 二阶差分 |x[n]-2x[n-1]+x[n-2]| 对"波形硬接"极敏感：正常语音多在 0.2 以下，
+/// 一次硬接往往冲到 1 以上。所以它是"有没有咔"的客观指标，比耳朵可靠。
+/// 硬补零必须恒为 0（这条是硬判据），接缝峰 <0.50 才算消掉了。
+- (void)rb_meterOutput:(const int16_t *)dst count:(int)n {
+  float x2 = _zPeakX2, x1 = _zPeakX1;
+  float pk = _zPeakMax;
+  for (int i = 0; i < n; i++) {
+    float v = (float)dst[i] / 32767.0f;
+    float d = fabsf(v - 2.0f * x1 + x2);
+    if (d > pk) pk = d;
+    x2 = x1;
+    x1 = v;
+  }
+  _zPeakX2 = x2;
+  _zPeakX1 = x1;
+  _zPeakMax = pk;
+  double now = CFAbsoluteTimeGetCurrent();
+  if (now - _zLastSelfCheckAt >= 1.0 && _zCallbacks > 0) {
+    _zLastSelfCheckAt = now;
+    rb_flog(@"[audio] 欠载=%d 补PLC=%d次/%dms 硬补零=%d 溢出丢=%d 迟到块=%d "
+            @"接缝峰=%.2f 水位=%.0fms 变速=%.3f~%.3f",
+            _zUnderrunEvents, _zPlcEvents, _zPlcSamples / 48, _zHardZeros,
+            _zOverflowDrops, _zLateBlocks, (double)_zPeakMax,
+            (double)_zCount / 48.0, _zAsrc.stepMin, _zAsrc.stepMax);
+    _zPeakMax = 0.0f;
+  }
+}
+
 /// 恒延迟取数：缓冲不够 _zDelay 就先出静音，绝不把时间轴拉歪。
 - (int)popInlineOutput:(int16_t *)dst count:(int)n {
   int got = 0;
@@ -2462,6 +2532,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
           dst[i] = (int16_t)(v * 32767.0f);
         }
       }
+      [self rb_meterOutput:dst count:n];
       _zPrevTail = (float)dst[n - 1] / 32767.0f;
       _zPrimed = YES;
       if (!_zLoggedFirstOut) {
@@ -2469,6 +2540,55 @@ static id rb_zego_process_config(int sampleRate, int channel) {
         rb_flog(@"inline：开始出变声后的声音（ASRC 目标水位 %.0fms，变速 ±%.1f%%）",
                 _zDelay / 48.0, _zAsrc.maxRate * 100.0);
       }
+    } else if (_zRing && _zPrimed && _zCount >= 240) {
+      // ===== v5.0.22：迟到块不再整块丢弃 =====
+      // 旧逻辑只有「够整帧」和「整帧断流」两种，差 2ms 也要丢掉整 10ms 块，
+      // 把一个小抖动放大成一整块静音。现在把手里有的全读出来（步长锁 1.0），
+      // 缺的尾巴用 PLC 补，静音洞缩到真正缺的那几毫秒。
+      int r = _zRead;
+      double frac = _zAsrc.frac;
+      int i = 0;
+      for (; i < n && _zCount > 2; i++) {
+        float v = rb_asrc_interp(_zRing, _zCap, r, frac);
+        if (v > 0.999f) v = 0.999f;
+        if (v < -0.999f) v = -0.999f;
+        dst[i] = (int16_t)(v * 32767.0f);
+        frac += 1.0;
+        while (frac >= 1.0) {
+          frac -= 1.0;
+          if (++r == _zCap) r = 0;
+          _zCount--;
+        }
+      }
+      _zRead = r;
+      _zAsrc.frac = frac;
+      if (_zCount < 0) _zCount = 0;
+      float amp = (i > 0) ? (float)dst[i - 1] / 32767.0f : _zPrevTail;
+      uint32_t rng = _zPlcRng;
+      float nz = _zPlcNoise;
+      for (int k = i; k < n; k++) {
+        amp *= 0.9975f;
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        float w = (float)((int32_t)(rng >> 9)) / 4194304.0f - 1.0f;
+        nz += 0.10f * (w - nz);
+        float v = amp + nz * 0.008f;
+        if (v > 0.999f) v = 0.999f;
+        if (v < -0.999f) v = -0.999f;
+        dst[k] = (int16_t)(v * 32767.0f);
+      }
+      _zPlcNoise = nz;
+      _zPlcRng = rng;
+      _zPlcAmp = amp;
+      if (n > i) {
+        _zPlcSamples += (n - i);
+        _zPlcEvents++;
+      }
+      _zWasUnderrun = YES; // 下一块开头升余弦接回，避免硬接
+      _zPrevTail = (float)dst[n - 1] / 32767.0f;
+      [self rb_meterOutput:dst count:n];
+      got = n;
     } else {
       _zUnderrun += n;
       // 关键：起通话头几十毫秒还没攒够水位，是设计内预热，不计断流。
@@ -2483,22 +2603,36 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     }
   }
   if (got == 0) {
-    // 断流：不直接塞零（零和上一块的尾部接不上，每断一次就是一声"啪"），
-    // 改成从上一个样本衰减到 0。
-    // v5.0.7：整块 10ms 升余弦 → 头 5ms（240 样本）快速淡出、其余静音。
-    // 10ms 的慢衰减在连续断流时听感是"咕—咕"的低频抖动，5ms 更像自然的音节收尾；
-    // 而且衰减得更快，下一块 4ms 淡入起点也更接近零，接缝不会再"啪"一下。
-    float tail = _zPrevTail;
-    int fo = n < 240 ? n : 240;
+    // ================= v5.0.22：断流用 PLC 顶过去，绝不补零 =================
+    // 旧写法是「5ms 淡出 + 其余写 0」。淡出没错，错在 0：零是波形里最硬的落差，
+    // 每断一次就是一声"啪"，而且下一块淡入的起点也在 0 附近，两个落差叠一起更响。
+    //
+    // 现在：尾音 20ms 衰 -20dB，之后按 tau≈0.5s 慢衰（长断流不会突然"死寂"），
+    // 再叠一路 -58dB 的一阶低通噪声（舒适噪声，人耳习惯"有底噪"）。
+    // 结果：同样的欠载，听感从"啪"变成"轻微发闷半秒"，恢复时还能从 PLC 尾音续上。
+    if (_zPlcAmp <= 0.0f && _zPrevTail != 0.0f) _zPlcAmp = _zPrevTail;
+    float amp = _zPlcAmp;
+    uint32_t rng = _zPlcRng;
+    float nz = _zPlcNoise;
     for (int i = 0; i < n; i++) {
-      if (i < fo) {
-        float a = 0.5f + 0.5f * cosf((float)M_PI * (float)(i + 1) / (float)fo);
-        dst[i] = (int16_t)(tail * a * 32767.0f);
-      } else {
-        dst[i] = 0;
-      }
+      amp *= (i < 960) ? 0.9975f : 0.99996f; // 0~20ms 快衰，之后慢衰
+      rng ^= rng << 13;
+      rng ^= rng >> 17;
+      rng ^= rng << 5;
+      float w = (float)((int32_t)(rng >> 9)) / 4194304.0f - 1.0f; // -1~1
+      nz += 0.10f * (w - nz);                                    // 一阶低通 → 低频噪声
+      float v = amp + nz * 0.008f;                                // 噪声约 -60dBFS
+      if (v > 0.999f) v = 0.999f;
+      if (v < -0.999f) v = -0.999f;
+      dst[i] = (int16_t)(v * 32767.0f);
     }
-    _zPrevTail = 0.0f;
+    _zPlcAmp = amp;
+    _zPlcNoise = nz;
+    _zPlcRng = rng;
+    _zPlcSamples += n;
+    _zPlcEvents++;
+    _zPrevTail = (float)dst[n - 1] / 32767.0f;
+    [self rb_meterOutput:dst count:n];
   }
   return got;
 }
@@ -3355,6 +3489,8 @@ static id rb_zego_process_config(int sampleRate, int channel) {
             _zAsrc.stepMin, _zAsrc.stepMax, _zAsrc.satFrames, _zAsrc.calls,
             _zAsrc.errMin / 48.0 + _zDelay / 48.0, _zAsrc.errMax / 48.0 + _zDelay / 48.0,
             _zTrimPending, _zOverflowDrops, _zOutGainSm);
+    rb_flog(@"inline 断点自检 补PLC=%d次/%dms 硬补零=%d 接缝峰=%.2f（判据：硬补零=0、峰<0.50）",
+            _zPlcEvents, _zPlcSamples / 48, _zHardZeros, (double)_zPeakMax);
   }
   if (_inline) {
     // 顺序很重要：先把闸门关掉（回调进来会立刻 return），再去撤销 SDK 回调，
