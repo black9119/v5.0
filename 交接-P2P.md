@@ -1,0 +1,88 @@
+# XR 项目交接（2026-12-31 13:15 存档）
+
+## 一、这次的目标（用户口径）
+在 iPhone XR（iPhone11,8 / iOS 18.1.1 22B91 / Dopamine 3.0.13 rootless）上，把自家变声语音嫁接到系统电话 App，做"界面全原生、不真拨运营商"的演示。四条硬口径：
+
+1. 彻底不要 PC；
+2. 自家 App 后台保活；
+3. 后台完全无痕——上划应用切换器只能看到系统电话 App，不能出现第二张卡；
+4. 手点系统「免提」真的外放。
+
+两条待办：A＝通话记录不再显示「未接/已取消」；B＝伪造通话不自动点亮「免提」。
+
+**新增约束（12-31 下午确定）**：演示时控制中心和设置里要"看不到网络还在连"，且不能露出蓝牙/以太网图标、不做界面伪装 → 走 **两台手机 AWDL 点对点传音频**（MultipeerConnectivity，AirDrop 同一条链路），彻底不需要登录 Zego 房间。
+
+## 二、已经完成 / 已证实的
+| 事项 | 状态 | 证据 |
+|---|---|---|
+| A：通话记录不显示未接/已取消 | ✅ 完成，PC-free 自动运行 | 设备 `/var/jb/usr/bin/abfix.sh` + LaunchDaemon `com.ab.abfix.plist`，日志 `/var/tmp/abfix.log`；用户已肉眼验收"不带红色标记" |
+| ② 后台保活 | ✅ 实测 195 秒存活 | `keepalive.py`：pid 不变，静音循环 + `UIBackgroundModes audio` |
+| 无界面形态（不产生切换器卡片） | ✅ 代码已就绪并出包 | `AppDelegate.swift` 的 `AB_HEADLESS=1` 分支 + Dart `abHeadless()`，5.0.19+20 起可编译 |
+| B（免提不自动点亮）App 侧路线 | ❌ 已证伪 | 通话中 App 侧 `holdReceiver route=Receiver`，界面仍白底高亮（截图 `53_live_1/2.png`）；按钮属 InCallService 自身 |
+| ④ 音频路由 API 正确做法 | ✅ 已定 | 不是 `overrideOutputAudioPort`（此机 no-op），而是 `setCategory(.playAndRecord, mode:.voiceChat, options:.defaultToSpeaker)` |
+| P2P 桥（RbP2P）代码 | ✅ 已入库 | `plugins/rb_voice/ios/Classes/RbP2P.{h,m}`，serviceType `rbvoice-p2p`，A 端邀请 / B 端等邀，音频 `MCSessionSendDataUnreliable` |
+| 5.0.22+23 包 | ✅ 已出（ab-p2p-3） | 云主机 `xr-handoff/ipa/Runner-5.0.22+23-ab-p2p-3.ipa` |
+
+## 三、今天踩的三个坑（下次别再踩）
+1. **`main.dart` 漏 import** → `'ZegoService' isn't a type`，CI 直接失败。改代码后先本地 grep 一遍导入。
+2. **`NSBonjourServices` 必须声明**（`_rbvoice-p2p._tcp`），否则 iOS 14+ 发现不到对端；`NSLocalNetworkUsageDescription` 也要有。
+3. **App 是沙盒进程，读写 `/var/tmp` 会被拦**——开关和日志必须放 App 容器 Documents：
+   - 开关：`/var/mobile/Containers/Data/Application/<容器UUID>/Documents/rb_p2p`，内容 `A` 或 `B`；
+   - 日志：同目录 `rbp2p.log`；
+   - 判断与取值都在原生侧 `RbP2PRoleInFile()`，Swift 侧不要再自己读文件（第一版就是这么错的，服务没起）。
+   - 本机 com.example.iosVoiceCall 的容器 UUID 是 `F1C6F9F1-AE03-4744-8755-8F749FEA7E23`（换包重装后会复用）。
+
+## 四、当前卡点
+1. **6 Plus 还没接入这台电脑**，P2P 两台互连还没验。它是否越狱未知：
+   - 有越狱 → 直接用 `inst_p2p.py` 装同一个包（ldid + uicache），我这边全自动；
+   - 没越狱 → 只能用用户自己的 Apple ID 签（Sideloadly/AltStore），7 天有效、包名会被改。
+2. **本地网络权限（iOS 14+）** 未验证。首次起 MCS 可能弹一次授权框；若弹，可用 root 预写 `TCC.db` 的 `kTCCServiceLocalNetwork` 行（`access` 表 schema 已确认：service/client/client_type/auth_value/auth_reason/auth_version/...）。
+3. **音频还没搬到 P2P**（M2），信令还在 Zego 房间附加信息里（M3）。
+
+## 五、下一步执行顺序（照这个做）
+### M1 链路连通（半天内可出结论）
+1. `python -m pymobiledevice3 usbmux list` 确认两台都在；
+2. XR 已有 `/var/tmp/p2pipa` 与装机脚本 `inst_p2p.py <ipa路径>`（会新建 UUID 目录、ldid 重签、uicache 注册）；6 Plus 同流程，只是 SSH 端口不同；
+3. 两台容器 Documents 各写 `rb_p2p`（A/B），启动 App；
+4. 读 `Documents/rbp2p.log`，看到 `found` → `invite` → `CONNECTED peers=1` 即通过；
+5. **关键验收**：控制中心把 Wi-Fi、蜂窝都点灰（不是飞行模式，飞行模式会关蓝牙/AWDL），再让 App 重启，仍 `CONNECTED` → AWDL 方案成立。若不成立，整条点对点路线要重新评估。
+
+### M2 音频搬到 P2P（1–2 天）
+接缝已定位在 `plugins/rb_voice/ios/Classes/RbVoicePlugin.m`：
+- 采集上行：`vpioHandleCapture` 里的 `sendCustomAudioCapturePCMData:dataLength:param:[channel:]`（约 1223 行附近）→ 换成 `RbP2PSendRaw(1, _vpioCap16, frames*2)`；
+- 渲染下行：`vpioHandleRender` 里的 `fetchCustomAudioRenderPCMData:dataLength:param:`（约 1271 行）→ 换成从 MCS 接收环形缓冲取帧；不足补静音；
+- 采样：VR 侧 VPIO 480 帧 @48k；6 Plus 用 AVAudioEngine 也设 48k（`setPreferredSampleRate:48000`），注意老机型重采样；
+- 变声、VPIO、AEC 一律不动；B 端不需要变声。
+- 抖动缓冲建议 3–6 帧（30–60ms），丢帧用淡出补，避免爆音。
+
+### M3 信令搬到 P2P（半天）
+`ZegoService.send()` 现在用 `setRoomExtraInfo`；改成 `RbP2PSendRaw(2, json)`，接收侧解析后走同一个 `onSignalReceived` 分发（invite/accept/hangup/command/timer）。
+保留 Zego 作为"有网时"的可选传输，用开关切换。
+
+### M4 收口（半天到 1 天）
+- A 端：LaunchDaemon `/var/jb/Library/LaunchDaemons/com.ab.headless.plist`（`AB_HEADLESS=1`、mobile 身份、KeepAlive），开机自启 → 上划无卡；
+- B 端：保持现有 UI（用户明确要求保留"真实电话 / Zego"选择）；
+- 全套在"控制中心全灰"状态下跑一通完整演示：系统电话 App 拨号 → 接通 → 变声互听 → 挂断 → 记录不带红色。
+
+## 六、常用命令与路径速查
+- 仓库：`https://github.com/black9119/v5.0.git`，云主机 worktree `/home/user/ab5`，分支 `ab-audio`，HEAD `c476e07`（5.0.22+23）
+- 出包：改代码 → `git push origin ab-audio` → `gh workflow run build-ios.yml --ref ab-audio` → `gh run download <run_id> -D out`
+- 中转：GitHub 在 Windows 上不可达 → 云主机 `FileBatchUpload` 拿 `aka.doubaocdn.com` 短链 → Windows `curl.exe -sL` 下载
+- 设备通道（只在 USB）：`python -m pymobiledevice3 usbmux forward 2223 22`（本轮用的 2223，避开他人占用的 2222）；frida 用 27042
+- SSH：`mobile` / `black963147`，脚本 `C:\Users\Administrator\ph\xr\xr.py`（`XR_PORT` 环境变量选端口）
+- 装机：`python inst_p2p.py <ipa路径>`（自动建容器、ldid、uicache）
+- 启 App：`uiopen -b com.example.iosVoiceCall`；读 P2P 日志：容器 `Documents/rbp2p.log`
+- 关网验收：控制中心点灰 Wi-Fi + 蜂窝（**不要**用飞行模式）
+- Zego 侧老接口（M3 要替换）：`ZegoService.send()` 的 `setRoomExtraInfo`
+
+## 七、文件中转与备份位置
+- 云主机备份目录：`/home/user/Doubao/chats/38462731366750210/xr-handoff/`
+  - `ipa/Runner-5.0.22+23-ab-p2p-3.ipa`（最新包，144MB）
+  - `win-scripts/`（Windows 侧全部 py/js/log，254 个文件，52MB）
+- 仓库与产物：`/home/user/ab5`（含 `out_p2p`/`out_p2p2`/`out_p3` 三次产物）
+- PC 本地：`C:\Users\Administrator\ph\xr\`（脚本）、`C:\Users\Administrator\ph\ipa\`（包）
+
+## 八、待用户确认
+1. 6 Plus 是否越狱（决定是我装还是用户自己签）；
+2. B 端界面保留"真实电话 / Zego"选择 → 用户已答复"留着"；
+3. 方案取舍已定：**点对点**，不再考虑蓝牙共享与界面伪装。
