@@ -47,6 +47,7 @@ BOOL RbP2PFlag(void) {
 @property (nonatomic, assign) NSInteger rxAudio;
 @property (nonatomic, assign) NSInteger txAudio;
 @property (nonatomic, assign) NSInteger rxSignal;
+@property (nonatomic, assign) NSInteger txSignal;
 @end
 
 static RbP2P *gP2P = nil;
