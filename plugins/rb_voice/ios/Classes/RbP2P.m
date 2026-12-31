@@ -68,8 +68,9 @@ static dispatch_queue_t gSendQ = nil;
 - (void)startWithRole:(NSString *)role {
   if (self.session) return;
   self.role = role ?: @"A";
+  NSString *uuid = [[NSUUID UUID] UUIDString];
   NSString *name = [NSString stringWithFormat:@"rbp2p-%@-%@", self.role,
-                    [[NSUUID UUID] UUIDString].substringToIndex(6)];
+                    [uuid substringToIndex:6]];
   self.me = [[MCPeerID alloc] initWithDisplayName:name];
   self.session = [[MCSession alloc] initWithPeer:self.me
                                 securityIdentity:nil
