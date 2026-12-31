@@ -9,10 +9,8 @@ import AVFoundation
 
 /// P2P 角色：设备上 /var/tmp/rb_p2p 文件内容为 A/B（存在即启用）
 func abP2PRole() -> String? {
-  guard FileManager.default.fileExists(atPath: "/var/tmp/rb_p2p") else { return nil }
-  let raw = (try? String(contentsOfFile: "/var/tmp/rb_p2p", encoding: .utf8)) ?? ""
-  let t = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-  return t.hasPrefix("B") ? "B" : "A"
+  // 判断与取值都放原生侧：App 沙盒读不到 /var/tmp，只能读自己容器的 Documents
+  return RbP2PRoleInFile() as String?
 }
 
 @main

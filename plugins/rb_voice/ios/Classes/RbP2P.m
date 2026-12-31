@@ -181,6 +181,16 @@ BOOL RbP2PConnected(void) {
   return p.session != nil && p.session.connectedPeers.count > 0;
 }
 
+NSString *RbP2PRoleInFile(void) {
+  NSString *inDoc = [rb_p2p_home_dir() stringByAppendingPathComponent:@"Documents/rb_p2p"];
+  NSString *raw = [NSString stringWithContentsOfFile:inDoc encoding:NSUTF8StringEncoding error:nil];
+  if (!raw) raw = [NSString stringWithContentsOfFile:@"/var/tmp/rb_p2p" encoding:NSUTF8StringEncoding error:nil];
+  if (!raw) return nil;
+  NSString *t = [[raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] uppercaseString];
+  if (t.length == 0) return @"A";
+  return [t hasPrefix:@"B"] ? @"B" : @"A";
+}
+
 void RbP2PStart(NSString *role) {
   if (!RbP2PFlag()) return;
   [[RbP2P shared] startWithRole:role];

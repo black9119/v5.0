@@ -8,6 +8,8 @@ BOOL RbP2PFlag(void);
 BOOL RbP2PConnected(void);
 /// 起服务（role: @"A" / @"B"），幂等
 void RbP2PStart(NSString *role);
+/// 读角色文件（容器 Documents/rb_p2p，回退 /var/tmp/rb_p2p），返回 @"A"/@"B"/nil
+NSString *RbP2PRoleInFile(void);
 /// 发一帧自定义数据：type 1=音频 PCM，type 2=JSON 信令
 void RbP2PSendRaw(uint8_t type, const void *bytes, int len);
 /// 写日志到 /var/tmp/rbp2p.log
