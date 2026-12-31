@@ -80,6 +80,20 @@ static NSString *rb_log_file_path(void) {
   return path;
 }
 
+/// 日志滚动：单个文件超过 2MB 就改名成 .1（只保留一份备份）。
+/// 长期挂着跑（无界面后台形态）时，voice.log 每 3 秒一行会一直涨，
+/// 以前没有上限，跑几十小时就把容器写满，并且每行都新建一个 NSDateFormatter。
+static void rb_log_rotate(NSString *path) {
+  if (path.length == 0) return;
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSDictionary *attr = [fm attributesOfItemAtPath:path error:nil];
+  if (!attr) return;
+  if ([attr fileSize] < 2 * 1024 * 1024) return;
+  NSString *bak = [path stringByAppendingString:@".1"];
+  [fm removeItemAtPath:bak error:nil];
+  [fm moveItemAtPath:path toPath:bak error:nil];
+}
+
 static void rb_flog(NSString *fmt, ...) {
   va_list args;
   va_start(args, fmt);
@@ -90,10 +104,15 @@ static void rb_flog(NSString *fmt, ...) {
 
   NSString *path = rb_log_file_path();
   if (path.length == 0) return;
-  NSDateFormatter *df = [[NSDateFormatter alloc] init];
-  df.dateFormat = @"HH:mm:ss.SSS";
+  static NSDateFormatter *rb_df = nil;
+  static dispatch_once_t rb_df_once;
+  dispatch_once(&rb_df_once, ^{
+    rb_df = [[NSDateFormatter alloc] init];
+    rb_df.dateFormat = @"HH:mm:ss.SSS";
+  });
+  rb_log_rotate(path);
   NSString *line = [NSString stringWithFormat:@"%@ %@\n",
-                                              [df stringFromDate:[NSDate date]], msg];
+                                              [rb_df stringFromDate:[NSDate date]], msg];
   NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
   FILE *f = fopen(path.fileSystemRepresentation, "a");
   if (f) {

@@ -9,7 +9,7 @@ import 'globals.dart';
 import 'zego_service.dart';
 import 'package:rb_voice/rb_voice.dart';
 
-const String kBuildTag = 'v5019+20-headless';
+const String kBuildTag = 'v5023+24-bugfix';
 
 
 /// 无界面入口（AB_HEADLESS=1 时由原生侧 runWithEntrypoint 调用）
@@ -18,15 +18,24 @@ const String kBuildTag = 'v5019+20-headless';
 Future<void> abHeadless() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Globals.loadConfig();
-  RbVoice.instance.logf('===== headless 启动 构建=$kBuildTag =====');
+  // 房间名跟着角色走：以前写死 A_User，B 端走无界面形态会进错房间，两端永远连不上
+  final String user = Globals.currentRole == 'B' ? 'B_User' : 'A_User';
+  RbVoice.instance.logf('===== headless 启动 构建=$kBuildTag role=${Globals.currentRole} 用户=$user =====');
   final ZegoService zego = ZegoService();
-  try {
-    await zego.init();
-    await zego.loginRoom('A_User');
-    await zego.startPublish();
-    RbVoice.instance.logf('headless: Zego 已进房并开始推流');
-  } catch (e) {
-    RbVoice.instance.logf('headless: Zego 启动失败 $e');
+  // 首次启动时麦克风授权/音频会话可能还没就绪，init 会直接抛；以前只打一行日志就放弃，
+  // 演示当场变成"没有声音"。改成有限次重试。
+  for (int i = 1; i <= 10; i++) {
+    try {
+      await zego.init();
+      await zego.loginRoom(user);
+      await zego.startPublish();
+      RbVoice.instance.logf('headless: Zego 已进房($user)并开始推流 第${i}次尝试成功');
+      return;
+    } catch (e) {
+      RbVoice.instance.logf('headless: Zego 第${i}次启动失败 $e');
+      if (i == 10) return;
+      await Future<void>.delayed(const Duration(seconds: 3));
+    }
   }
 }
 

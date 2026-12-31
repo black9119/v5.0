@@ -76,6 +76,6 @@
 		<string>_rbvoice-p2p._tcp</string>
 	</array>
 	<key>ABBuild</key>
-	<string>ab-p2p-3</string>
+	<string>ab-bugfix-1</string>
 </dict>
 </plist>

@@ -27,10 +27,21 @@ static NSString *rb_p2p_log_path(void) {
   return cached;
 }
 
+/// 日志滚动：超过 2MB 改名 .1（只留一份）。P2P 长期挂着跑，日志不能无限涨。
+static void rb_p2p_rotate(NSString *path) {
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSDictionary *attr = [fm attributesOfItemAtPath:path error:nil];
+  if (!attr || [attr fileSize] < 2 * 1024 * 1024) return;
+  NSString *bak = [path stringByAppendingString:@".1"];
+  [fm removeItemAtPath:bak error:nil];
+  [fm moveItemAtPath:path toPath:bak error:nil];
+}
+
 static void rb_p2p_append(NSString *line) {
   NSString *s = [NSString stringWithFormat:@"%.3f %@\n",
                  [[NSDate date] timeIntervalSince1970], line];
   NSString *path = rb_p2p_log_path();
+  rb_p2p_rotate(path);
   NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
   if (!fh) {
     [s writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:nil];
@@ -70,6 +81,8 @@ BOOL RbP2PFlag(void) {
 @property (nonatomic, assign) NSInteger txAudio;
 @property (nonatomic, assign) NSInteger rxSignal;
 @property (nonatomic, assign) NSInteger txSignal;
+@property (nonatomic, strong) MCPeerID *lastPeer;
+@property (nonatomic, assign) BOOL retrying;
 @end
 
 static RbP2P *gP2P = nil;
@@ -123,11 +136,19 @@ didReceiveInvitationFromPeer:(MCPeerID *)peerID
 
 - (void)browser:(MCNearbyServiceBrowser *)browser foundPeer:(MCPeerID *)peerID
   withDiscoveryInfo:(NSDictionary<NSString *, NSString *> *)info {
-  RbP2PLog(@"found %@ role=%@", peerID.displayName, info[@"role"] ?: @"?");
+  NSString *peerRole = info[@"role"];
+  RbP2PLog(@"found %@ role=%@", peerID.displayName, peerRole ?: @"?");
+  // 同角色（两台 A / 两台 B）永远连不出结果，还会互相抢邀请把状态机搅乱，直接跳过
+  if (peerRole.length > 0 && [peerRole isEqualToString:self.role]) {
+    RbP2PLog(@"skip same-role %@", peerID.displayName);
+    return;
+  }
   self.found[peerID.displayName] = peerID;
+  self.lastPeer = peerID;
   if (self.session.connectedPeers.count > 0) return;
   // A 端主动邀请；B 端等着被邀，避免两边同时邀请撞车
   if ([self.role isEqualToString:@"A"]) {
+    RbP2PLog(@"invite %@", peerID.displayName);
     [browser invitePeer:peerID toSession:self.session withContext:nil timeout:20];
   }
 }
@@ -143,8 +164,44 @@ didReceiveInvitationFromPeer:(MCPeerID *)peerID
               : state == MCSessionStateConnecting ? @"connecting" : @"disconnected";
   RbP2PLog(@"state %@ -> %@", peerID.displayName, s);
   if (state == MCSessionStateConnected) {
+    self.retrying = NO;
     RbP2PLog(@"CONNECTED peers=%lu", (unsigned long)session.connectedPeers.count);
+    return;
   }
+  if (state == MCSessionStateNotConnected && session.connectedPeers.count == 0) {
+    [self scheduleReconnect];
+  }
+}
+
+/// AWDL 很容易掉（切飞行、Wi-Fi 图标变灰、两台机离远一点）。以前掉线后再也不重启发现，
+/// 演示到一半就永久哑掉；这里重启广播/浏览并按需重邀一次。
+- (void)scheduleReconnect {
+  if (self.retrying) return;
+  self.retrying = YES;
+  RbP2PLog(@"schedule reconnect");
+  RbP2P *__weak w = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), ^{
+    RbP2P *s = w;
+    if (!s) return;
+    [s.advertiser stopAdvertisingPeer];
+    [s.browser stopBrowsingForPeers];
+    [s.advertiser startAdvertisingPeer];
+    [s.browser startBrowsingForPeers];
+    RbP2PLog(@"discovery restarted");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+      RbP2P *s2 = w;
+      if (!s2) return;
+      s2.retrying = NO;
+      if (s2.session.connectedPeers.count > 0) return;
+      if (![s2.role isEqualToString:@"A"]) return;
+      MCPeerID *p = s2.lastPeer;
+      if (!p) return;
+      RbP2PLog(@"re-invite %@", p.displayName);
+      [s2.browser invitePeer:p toSession:s2.session withContext:nil timeout:20];
+    });
+  });
 }
 
 - (void)session:(MCSession *)session didReceiveData:(NSData *)data fromPeer:(MCPeerID *)peerID {
