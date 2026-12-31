@@ -39,8 +39,9 @@ final class ABKeeper {
     configureSession(forceReceiver: true)
     startSilentLoop()
     NSLog("ab keeper started cat=%@ route=%@", AVAudioSession.sharedInstance().category.rawValue, routeDescription())
+    registerDarwinRoutes()
     DispatchQueue.main.async {
-      self.timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { _ in self.tick() }
+      self.timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in self.tick() }
     }
   }
 
@@ -49,6 +50,22 @@ final class ABKeeper {
     timer?.invalidate(); timer = nil
     started = false
     NSLog("ab keeper stopped")
+  }
+
+  private func registerDarwinRoutes() {
+    let names = ["com.ab.speaker", "com.ab.receiver", "com.ab.hold", "com.ab.keep"]
+    let cb: CFNotificationCallback = { _, _, name, _, _ in
+      guard let cf = name else { return }
+      let raw = cf.rawValue as String
+      let m = raw.replacingOccurrences(of: "com.ab.", with: "")
+      ABKeeper.shared.applyMode(m)
+    }
+    for n in names {
+      CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
+                                     Unmanaged.passUnretained(self).toOpaque(), cb,
+                                     n as CFString, nil, .deliverImmediately)
+    }
+    NSLog("ab darwin routes registered")
   }
 
   private func modeURL() -> URL? {
@@ -63,12 +80,17 @@ final class ABKeeper {
     }
     let mode = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     guard mode != lastMode else { return }
+    applyMode(mode)
+  }
+
+  func applyMode(_ mode: String) {
     lastMode = mode
     NSLog("ab mode -> %@", mode)
     switch mode {
     case "hold": holdReceiverDuringCall()
     case "speaker": _ = setSpeaker(true)
     case "receiver": _ = setSpeaker(false)
+    case "keep": break
     default: break
     }
   }
@@ -89,22 +111,12 @@ final class ABKeeper {
 
   @discardableResult
   func setSpeaker(_ on: Bool) -> Bool {
-    let s = AVAudioSession.sharedInstance()
-    do {
-      try s.overrideOutputAudioPort(on ? .speaker : .none)
-      NSLog("ab setSpeaker(%d) ok route=%@", on ? 1 : 0, routeDescription())
-      return true
-    } catch {
-      NSLog("ab override err: %@ fallback", String(describing: error))
-      configureSession(forceReceiver: !on)
-      do {
-        try s.overrideOutputAudioPort(on ? .speaker : .none)
-        return true
-      } catch {
-        NSLog("ab fallback err: %@", String(describing: error))
-        return false
-      }
-    }
+    // iOS 18 实测：overrideOutputAudioPort 在这台机器上不报错但路由不动（空操作）；
+    // 唯一可靠的是重设 category 选项 .defaultToSpeaker / 去掉它。
+    configureSession(forceReceiver: !on)
+    let ok = routeDescription().contains("Speaker")
+    NSLog("ab setSpeaker(%d) want=%d route=%@", on ? 1 : 0, ok ? 1 : 0, routeDescription())
+    return ok
   }
 
   /// 3 号实验：把会话固定在听筒上
