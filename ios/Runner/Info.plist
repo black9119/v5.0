@@ -71,6 +71,10 @@
 		<string>voip</string>
 		<string>audio</string>
 	</array>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_rbvoice-p2p._tcp</string>
+	</array>
 	<key>ABBuild</key>
 	<string>ab-p2p-1</string>
 </dict>
