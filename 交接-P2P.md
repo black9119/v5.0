@@ -86,3 +86,19 @@
 1. 6 Plus 是否越狱（决定是我装还是用户自己签）；
 2. B 端界面保留"真实电话 / Zego"选择 → 用户已答复"留着"；
 3. 方案取舍已定：**点对点**，不再考虑蓝牙共享与界面伪装。
+
+## 2026-12-31 14:00 云主机自测与修复（5.0.23+24 / ab-bugfix-1）
+云主机装了 Flutter 3.19.6（`/home/user/fl/flutter/bin`），可离线跑 `flutter analyze` 与 `flutter test`。
+
+自测结论：
+- `flutter analyze`：0 error / 0 warning（仅 2 条 info：ZegoScenario.Communication 弃用、web1.0 多余 import）。
+- `flutter test`：7 个功能测试全过（拨号页 414x736/375x667/320x568 布局、归属地、layout_check）。
+- 2 个 golden 像素测试失败（11~12% diff）：Linux 无 SF 字体、渲染与生成基线时的机器不同，属环境差异，非代码 bug。
+
+修掉的 4 个真 bug：
+1. `rb_flog`（voice.log）无上限 + 每行新建 NSDateFormatter —— 后台长跑会把容器写满、拖慢音频线程。改为 >2MB 滚动成 `.1`，formatter 静态复用。
+2. `rb_p2p_append`（rbp2p.log）同样无上限 → 同样加 2MB 滚动。
+3. `RbP2P` 掉线后不重启发现/不重邀 —— AWDL 一断（切飞行、Wi-Fi 灰、走远）演示就永久哑。新增 `scheduleReconnect`：断线 2s 后重启广播+浏览，再过 2s 由 A 端重邀 lastPeer；同角色（A↔A / B↔B）直接跳过，避免互抢邀请。
+4. `abHeadless` 房间名写死 `A_User` + 失败即放弃 —— B 端无界面会进错房；麦克风授权/会话未就绪时 init 抛异常后永不重试。改为按 `Globals.currentRole` 取 `A_User`/`B_User`，最多 10 次、每次隔 3s 重试。
+
+产物：CI run 52909168226 success，包 `Runner-5.0.23+24-ab-bugfix-1.ipa`（138MB，云 `xr-handoff/ipa/`，短链 https://aka.doubaocdn.com/s/FlaJN4aRVj ）。Info.plist 校验通过（显示名「电话」、UIBackgroundModes voip+audio、NSBonjourServices `_rbvoice-p2p._tcp`）。尚未装到 XR：Windows 客户端当前离线。
