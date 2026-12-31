@@ -6,6 +6,7 @@ import 'app_fonts.dart';
 import 'b_call_screen.dart';
 import 'dialer_screen.dart';
 import 'globals.dart';
+import 'zego_service.dart';
 import 'package:rb_voice/rb_voice.dart';
 
 const String kBuildTag = 'v5019+20-headless';
