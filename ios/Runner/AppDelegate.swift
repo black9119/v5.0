@@ -6,6 +6,15 @@ import AVFoundation
 /// 正常启动：走 UIApplicationMain（SpringBoard 拉起，会有应用切换器卡片）
 /// AB_HEADLESS=1：走无界面 Flutter 引擎（不接 SpringBoard，不产生切换器卡片，
 ///                用于"后台完全无痕"的演示形态；由 LaunchDaemon 开机拉起）
+
+/// P2P 角色：设备上 /var/tmp/rb_p2p 文件内容为 A/B（存在即启用）
+func abP2PRole() -> String? {
+  guard FileManager.default.fileExists(atPath: "/var/tmp/rb_p2p") else { return nil }
+  let raw = (try? String(contentsOfFile: "/var/tmp/rb_p2p", encoding: .utf8)) ?? ""
+  let t = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+  return t.hasPrefix("B") ? "B" : "A"
+}
+
 @main
 struct RunnerMain {
   static func main() {
@@ -15,6 +24,7 @@ struct RunnerMain {
       GeneratedPluginRegistrant.register(with: engine)
       engine.run(withEntrypoint: "abHeadless")
       ABKeeper.shared.start()
+      if let role = abP2PRole() { RbP2PStart(role) }
       RunLoop.main.run()
       return
     }
@@ -29,6 +39,7 @@ struct RunnerMain {
   ) -> Bool {
     GeneratedPluginRegistrant.register(with: self)
     ABKeeper.shared.start()
+    if let role = abP2PRole() { RbP2PStart(role) }
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
