@@ -69,6 +69,9 @@
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>voip</string>
+		<string>audio</string>
 	</array>
+	<key>ABBuild</key>
+	<string>ab-audio-1</string>
 </dict>
 </plist>
