@@ -72,6 +72,6 @@
 		<string>audio</string>
 	</array>
 	<key>ABBuild</key>
-	<string>ab-headless-1</string>
+	<string>ab-p2p-1</string>
 </dict>
 </plist>
