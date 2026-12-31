@@ -1,0 +1,34 @@
+name: Analyze And Test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.19.6'
+          channel: stable
+          cache: true
+
+      - name: Pub get
+        run: flutter pub get
+
+      - name: Flutter analyze
+        run: flutter analyze --no-fatal-infos | tee analyze.txt || true
+
+      - name: Flutter test
+        run: flutter test --no-pub 2>&1 | tee test.txt || true
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "=== ANALYZE (errors/warnings) ==="
+          grep -E "error •|warning •" analyze.txt | head -80 || true
+          echo "=== TEST ==="
+          tail -40 test.txt || true
