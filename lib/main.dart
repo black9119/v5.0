@@ -8,7 +8,26 @@ import 'dialer_screen.dart';
 import 'globals.dart';
 import 'package:rb_voice/rb_voice.dart';
 
-const String kBuildTag = 'v5014+15';
+const String kBuildTag = 'v5019+20-headless';
+
+
+/// 无界面入口（AB_HEADLESS=1 时由原生侧 runWithEntrypoint 调用）
+/// 不建任何界面：只做保活 + Zego 进房 + 推流，保证系统电话 App 才是唯一"看得见"的界面。
+@pragma('vm:entry-point')
+Future<void> abHeadless() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await Globals.loadConfig();
+  RbVoice.instance.logf('===== headless 启动 构建=$kBuildTag =====');
+  final ZegoService zego = ZegoService();
+  try {
+    await zego.init();
+    await zego.loginRoom('A_User');
+    await zego.startPublish();
+    RbVoice.instance.logf('headless: Zego 已进房并开始推流');
+  } catch (e) {
+    RbVoice.instance.logf('headless: Zego 启动失败 $e');
+  }
+}
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();

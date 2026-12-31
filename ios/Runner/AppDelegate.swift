@@ -2,7 +2,26 @@ import UIKit
 import Flutter
 import AVFoundation
 
-@UIApplicationMain
+/// 启动入口
+/// 正常启动：走 UIApplicationMain（SpringBoard 拉起，会有应用切换器卡片）
+/// AB_HEADLESS=1：走无界面 Flutter 引擎（不接 SpringBoard，不产生切换器卡片，
+///                用于"后台完全无痕"的演示形态；由 LaunchDaemon 开机拉起）
+@main
+struct RunnerMain {
+  static func main() {
+    if ProcessInfo.processInfo.environment["AB_HEADLESS"] != nil {
+      NSLog("ab headless runner start")
+      let engine = FlutterEngine(name: "ab_headless", project: nil)
+      GeneratedPluginRegistrant.register(with: engine)
+      engine.run(withEntrypoint: "abHeadless")
+      ABKeeper.shared.start()
+      RunLoop.main.run()
+      return
+    }
+    UIApplicationMain(CommandLine.argc, CommandLine.unsafeArgv, nil, NSStringFromClass(AppDelegate.self))
+  }
+}
+
 @objc class AppDelegate: FlutterAppDelegate {
   override func application(
     _ application: UIApplication,
