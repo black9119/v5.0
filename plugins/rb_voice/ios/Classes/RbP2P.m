@@ -6,14 +6,34 @@
 #define RB_P2P_TYPE_SIGNAL 2
 #define RB_P2P_SERVICE @"rbvoice-p2p"
 
-static NSString *const kLogPath = @"/var/tmp/rbp2p.log";
+/// App 是沙盒进程，读写 /var/tmp 会被沙盒拦；日志与开关优先落在 App 自己容器的
+/// Documents 里（headless 直接跑二进制时 home=/var/mobile，仍回退 /var/tmp）
+static NSString *rb_p2p_home_dir(void) { return NSHomeDirectory() ?: @"/var/mobile"; }
+
+static NSString *rb_p2p_log_path(void) {
+  static NSString *cached = nil;
+  if (cached) return cached;
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *inDoc = [rb_p2p_home_dir() stringByAppendingPathComponent:@"Documents/rbp2p.log"];
+  NSString *docDir = [inDoc stringByDeletingLastPathComponent];
+  if (![fm fileExistsAtPath:docDir]) {
+    [fm createDirectoryAtPath:docDir withIntermediateDirectories:YES attributes:nil error:nil];
+  }
+  if ([fm fileExistsAtPath:inDoc] || [fm createFileAtPath:inDoc contents:nil attributes:nil]) {
+    cached = inDoc;
+  } else {
+    cached = @"/var/tmp/rbp2p.log";
+  }
+  return cached;
+}
 
 static void rb_p2p_append(NSString *line) {
   NSString *s = [NSString stringWithFormat:@"%.3f %@\n",
                  [[NSDate date] timeIntervalSince1970], line];
-  NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:kLogPath];
+  NSString *path = rb_p2p_log_path();
+  NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
   if (!fh) {
-    [s writeToFile:kLogPath atomically:NO encoding:NSUTF8StringEncoding error:nil];
+    [s writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:nil];
     return;
   }
   @try {
@@ -34,6 +54,8 @@ void RbP2PLog(NSString *fmt, ...) {
 
 BOOL RbP2PFlag(void) {
   struct stat st;
+  NSString *inDoc = [rb_p2p_home_dir() stringByAppendingPathComponent:@"Documents/rb_p2p"];
+  if (stat(inDoc.fileSystemRepresentation, &st) == 0) return YES;
   return stat("/var/tmp/rb_p2p", &st) == 0;
 }
 
