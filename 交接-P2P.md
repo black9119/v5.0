@@ -138,3 +138,38 @@ Zego 的音频与信令都要房间、要服务器。演示的硬口径是「下
 2. A 端拨号 → B 端界面振铃 → 接听 → 双向能听到人声（不是哒哒声）；
 3. `stat` 行里 `lost` 接近 0、`under` 少、`depth` 稳在 60~120ms；
 4. 下拉控制中心/设置里看不到 Wi-Fi/蜂窝处于"已连接"，通话照样能通。
+
+## 2027-01-02 10:30 5.0.25+26 与真机现状（XR 已装）
+
+### 5.0.25+26 修的两个问题
+1. **无界面形态启动即崩**：`AB_HEADLESS=1` 直跑二进制，`GeneratedPluginRegistrant.register`
+   在 `engine.run` 之前就 `setMethodCallHandler`，Flutter 断言"引擎必须先 run"，
+   抛 `NSInternalInconsistencyException` 把进程带走。顺序改成先 run 再注册。
+   这是「后台保活 + 上划看不到自家 App」的地基，现在真机已验证能起来。
+2. **P2P 状态误判**：无界面形态下 Dart 可能比 MethodChannel 先跑，`p2pStatus` 拿不到就当成
+   "未启用"，接着去 `createEngineWithProfile` —— 白白留一条联网痕迹。改成 10 次×150ms 重试。
+
+### 真机验证（XR，v5025+26-p2p-hl）
+```
+headless 启动 构建=v5025+26-p2p-hl role= 用户=A_User
+P2P 模式：跳过 Zego 初始化（角色=A）
+P2P 模式：跳过 loginRoom，身份=A_User 链路=未连
+vpioStart ok 采样率=48000 增益=1.00 AGC=1 路由=Receiver 诊断档=1 IO=10ms
+P2P 模式：VPIO 启动=成功 增益=1.0 免提=false 链路=未连 抖动目标=60ms
+VPIO 健康 采集回调=911 渲染回调=911 渲染静音=911   ← 10ms 一帧，采集侧正常
+```
+结论：M2 的接缝通了——采集回调在跑、渲染从（空的）抖动缓冲取帧所以 100% 静音，
+有对端时才会出声。**双向人声仍需 6 Plus 接入才能验收。**
+
+### 顺手清掉的历史包袱
+容器 `Documents/ab_mode` 原来是 `hold`，`ABKeeper` 会一直把会话压回听筒，
+和「手点免提真外放」直接冲突 —— 已删除，以后不要再写这个文件。
+
+### 已知小瑕疵（下次改动顺手改）
+- `main.dart` 的 `abHeadless` 成功日志仍写「Zego 已进房并开始推流」，P2P 模式下其实没碰 Zego，
+  读日志时别被它误导。
+
+### 产物
+- CI run 53231004310 success，`Runner-5.0.25+26-p2p-unsigned.ipa`（138MB）
+- 桌面：`C:\Users\Administrator\Desktop\Runner-5.0.25+26-p2p-unsigned.ipa`（给 6 Plus 自签）
+- 短链：https://aka.doubaocdn.com/s/wmldNP6Xbf
