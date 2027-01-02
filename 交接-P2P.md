@@ -173,3 +173,57 @@ VPIO 健康 采集回调=911 渲染回调=911 渲染静音=911   ← 10ms 一帧
 - CI run 53231004310 success，`Runner-5.0.25+26-p2p-unsigned.ipa`（138MB）
 - 桌面：`C:\Users\Administrator\Desktop\Runner-5.0.25+26-p2p-unsigned.ipa`（给 6 Plus 自签）
 - 短链：https://aka.doubaocdn.com/s/wmldNP6Xbf
+
+---
+
+## 5.0.26+27 / 5.0.27+28：把「守护形态」做成能长跑（2027-01-02）
+
+### 一、守护怎么装（rootless 的关键差异）
+`/Library/LaunchDaemons` 在 Dopamine rootless 上是只读的，写进去必然报
+`Read-only file system`。正确位置是 **`/var/jb/Library/LaunchDaemons`**，
+`launchctl` 也要用 **`/var/jb/usr/bin/launchctl`**（`bootout` → `bootstrap system`）。
+
+`sh/install_daemon.sh`（首次安装）与 `sh/upgrade_daemon.sh`（升级包时停守护→就地替换&重签→
+装新 plist→重新 bootstrap）已经把这两条固定下来。装好后 `launchctl print system/com.ab.engine`
+能看到 `path = /private/preboot/.../procursus/Library/LaunchDaemons/com.ab.engine.plist`、`state = running`。
+
+**plist 里 `KeepAlive` 改成了 `{SuccessfulExit=false}`**：崩溃/被杀会被 launchd 自动拉起，
+正常退出就不管，配 `ThrottleInterval 30` 不会变成重启风暴。这是"长时间无人值守"的兜底。
+
+### 二、抓到并修掉的真 bug：实时线程内存单向上涨
+现象：守护跑起来内存一直涨，旧包（5.0.26+27）实测 35.5MB → 84.7MB（5.9 分钟，~8MB/分钟）。
+
+根因：`RbP2PFlag()` 每次调用都 `stringByAppendingPathComponent:` 造一个 autoreleased NSString，
+而它被**采集和渲染回调每 10ms 各调一次**（200 次/秒）；CoreAudio 的 IO 线程**没有 autorelease pool**，
+这些字符串就这么永久挂住 —— 200×0.5KB ≈ 100KB/s ≈ 6MB/分钟，和实测完全对得上。跑两三个小时足以
+把守护撑到被 jetsam 带走（而 `KeepAlive` 一开就会变成"跑一段、崩一次、重启"的抖动）。
+
+修法（5.0.27+28）：
+1. `RbP2PFlag()` 路径只拼一次、结果缓存；未启用时最多每 2 秒回查一次 → **实时线程零分配**
+2. `vpioHandleCapture:` / `vpioHandleRender:` 整体套 `@autoreleasepool` 兜底
+3. 顺手修两个可观测性问题：
+   - `rb_p2p_home_dir()` 改用 `NSSearchPathForDirectoriesInDomains`，**root 守护与可见 App 现在写同一份
+     `Documents/rbp2p.log`**（以前 root 下 `NSHomeDirectory()=/var/root`，日志根本落不下来）
+   - 5 秒统计心跳的 `dispatch_source_t` 原来是局部变量，方法返回就被 ARC 释放 —— 定时器直接没了，
+     `rbp2p.log` 里**一条 `stat` 行都没有**；改为静态持有后每 5 秒稳定一行
+
+### 三、长跑观测：voice.log 每 3 秒多了一行体检
+```
+[长跑] 存活=10.5分钟 内存=33.5MB 采集回调=63218 渲染回调=63218
+```
+`存活` 从本进程第一行心跳算起（重启就归零，等于"这次跑了多久"），`内存` 是 `mach_task_basic_info`
+的 resident_size。判断标准很简单：**内存这条线应该是一条平的**（修完稳在 33~34MB，不再爬升）。
+
+### 四、真机实测记录
+| 项 | 结果 |
+|---|---|
+| 5.0.26+27 守护启动 + VPIO 48k | 通过（但内存 8MB/分钟往上爬） |
+| 5.0.27+28 守护启动 + VPIO 48k | 通过，内存 33.5MB **10.5 分钟零增长**（63218 帧采集/渲染，回调间隔 max 11ms） |
+| `rbp2p.log` 统计心跳 | 每 5 秒一行 `stat rx=0 … peers=0`（未连对端） |
+| 应用切换器是否会出现自家 App | 结构性排除：守护由 launchd 拉起、没有 UIApplication 场景；`/var/mobile/Library/SplashBoard/Snapshots` 里没有 `com.example.*` 快照 |
+| 免提切扬声器 | 前一轮已验：`路由变化 reason=3 新路由=[Speaker(扬声器)]` / 回到 `Receiver` |
+
+### 五、产物
+- CI run 53240779963 success（`5.0.27+28`），短链 https://aka.doubaocdn.com/s/7J5xa0mtvc
+- 桌面 `C:\Users\Administrator\Desktop\Runner-5.0.27+28-unsigned.ipa`（144MB，给 6 Plus 自签也用这份）
+- 设备上守护已换成 5.0.27+28，`launchctl list` 里 pid 一直在涨但内存不动
