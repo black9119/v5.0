@@ -5,7 +5,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:rb_voice/rb_voice.dart';
 import 'package:url_launcher/url_launcher.dart';
-import 'package:zego_express_engine/zego_express_engine.dart';
 
 import 'audio_manager.dart';
 import 'app_fonts.dart';
@@ -235,7 +234,8 @@ class _ACallScreenState extends State<ACallScreen> {
 
   Future<void> _toggleMute() async {
     setState(() => _muted = !_muted);
-    await ZegoExpressEngine.instance.muteMicrophone(_muted);
+    // P2P 模式下 Zego 没有引擎可调，走 _zego.setMuted（内部清零采集帧）
+    await _zego.setMuted(_muted);
   }
 
   /// FaceTime 通话：唤起系统 FaceTime 视频通话（facetime:// 号码）。

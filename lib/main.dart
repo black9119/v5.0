@@ -6,10 +6,11 @@ import 'app_fonts.dart';
 import 'b_call_screen.dart';
 import 'dialer_screen.dart';
 import 'globals.dart';
+import 'p2p_service.dart';
 import 'zego_service.dart';
 import 'package:rb_voice/rb_voice.dart';
 
-const String kBuildTag = 'v5023+24-bugfix';
+const String kBuildTag = 'v5024+25-p2p';
 
 
 /// 无界面入口（AB_HEADLESS=1 时由原生侧 runWithEntrypoint 调用）
@@ -18,6 +19,9 @@ const String kBuildTag = 'v5023+24-bugfix';
 Future<void> abHeadless() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Globals.loadConfig();
+  // v5.0.24：先探 P2P 角色（脚本已在设备上写死角色，B 端靠界面开关写文件）。
+  // 必须在 ZegoService.init 之前，否则会先去建 Zego 引擎。
+  await P2PService.instance.init();
   // 房间名跟着角色走：以前写死 A_User，B 端走无界面形态会进错房间，两端永远连不上
   final String user = Globals.currentRole == 'B' ? 'B_User' : 'A_User';
   RbVoice.instance.logf('===== headless 启动 构建=$kBuildTag role=${Globals.currentRole} 用户=$user =====');
@@ -42,9 +46,13 @@ Future<void> abHeadless() async {
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Globals.loadConfig();
+  await P2PService.instance.init();
   // 构建标记：每次拉日志第一眼就能确认对方手机上装的是哪一版
   RbVoice.instance.logf('===== App 启动 构建=$kBuildTag =====');
   RbVoice.instance.logf('系统 ${Platform.operatingSystem} ${Platform.operatingSystemVersion}');
+  RbVoice.instance.logf(
+      'P2P 通道 enabled=${P2PService.instance.enabled} role=${P2PService.instance.role} '
+      'connected=${P2PService.instance.connected} 抖动目标=${P2PService.instance.jitterMs}ms');
   runApp(const MyApp());
 }
 

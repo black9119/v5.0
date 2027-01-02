@@ -5,6 +5,7 @@
 #import "rb_ns.h"
 #import "rb_asrc.h"
 #import "RbVpioEngine.h"
+#import "RbP2P.h"
 
 #import <AVFoundation/AVFoundation.h>
 #import <Flutter/Flutter.h>
@@ -155,6 +156,7 @@ static void rb_log_footprint(NSString *tag) {
 - (void)warmupEngine;
 - (void)notifyVoiceFallback:(NSString *)reason;
 - (void)autoRecoverIfNeeded;
+- (void)rb_onP2PSignal:(NSNotification *)note;
 @end
 
 static id rb_zego_engine(void);
@@ -359,6 +361,7 @@ static int rb_perm_int(void) {
   double _vpioDiagIoSeconds;
   BOOL _vpioDiagBypassVp;
   int _vpioDiagProfile;
+  BOOL _vpioCapMute; // v5.0.24：P2P 模式下的静音（Zego 不可用时只能自己清零采集帧）
 }
 
 + (void)registerWithRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
@@ -395,13 +398,46 @@ static int rb_perm_int(void) {
                                                name:AVAudioSessionRouteChangeNotification
                                              object:nil];
   instance->_zRouteObserverOn = YES;
-  rb_flog(@"=== 插件注册 pid=%d ===", (int)getpid());
+  // v5.0.24：P2P 收到对端信令 → 转给 Dart（M3 把 setRoomExtraInfo 搬到 AWDL 上）
+  [[NSNotificationCenter defaultCenter] addObserver:instance
+                                           selector:@selector(rb_onP2PSignal:)
+                                               name:RbP2PSignalNotification
+                                             object:nil];
+  rb_flog(@"=== 插件注册 pid=%d p2p=%d role=%@ ===", (int)getpid(), (int)RbP2PFlag(),
+          RbP2PRoleInFile() ?: @"-");
   rb_log_footprint(@"启动");
   [registrar addMethodCallDelegate:instance channel:channel];
 }
 
 - (void)handleMethodCall:(FlutterMethodCall *)call result:(FlutterResult)result {
-  if ([call.method isEqualToString:@"log"]) {
+  if ([call.method isEqualToString:@"vpioSetMute"]) {
+    BOOL on = NO;
+    if ([call.arguments isKindOfClass:[NSNumber class]]) on = [(NSNumber *)call.arguments boolValue];
+    else if ([call.arguments isKindOfClass:[NSDictionary class]])
+      on = [((NSDictionary *)call.arguments)[@"on"] boolValue];
+    _vpioCapMute = on;
+    rb_flog(@"P2P 静音=%@", on ? @"开" : @"关");
+    result(@(YES));
+  } else if ([call.method isEqualToString:@"p2pSendSignal"]) {
+    NSString *json = [call.arguments isKindOfClass:[NSString class]] ? (NSString *)call.arguments : @"";
+    RbP2PSendSignal(json);
+    result(@(RbP2PConnected()));
+  } else if ([call.method isEqualToString:@"p2pStatus"]) {
+    NSString *role = RbP2PRoleInFile();
+    result(@{
+      @"enabled" : @(RbP2PFlag()),
+      @"connected" : @(RbP2PConnected()),
+      @"role" : role ?: @"",
+      @"jitterMs" : @((int)(RbP2PJitterFrames() * 1000 / 48000)),
+    });
+  } else if ([call.method isEqualToString:@"p2pSetRole"]) {
+    // 界面上切 A/B/关：写 App 自己容器的 Documents/rb_p2p，B 端（未越狱）也能用
+    NSString *role = [call.arguments isKindOfClass:[NSString class]] ? (NSString *)call.arguments : @"";
+    BOOL ok = RbP2PSetRoleInFile(role);
+    if (ok && role.length > 0) RbP2PStart(role);
+    rb_flog(@"p2pSetRole %@ ok=%d connected=%d", role, (int)ok, (int)RbP2PConnected());
+    result(@(ok));
+  } else if ([call.method isEqualToString:@"log"]) {
     rb_flog(@"[Dart] %@", [call.arguments description]);
     result(nil);
   } else if ([call.method isEqualToString:@"logSession"]) {
@@ -1149,6 +1185,14 @@ static int rb_perm_int(void) {
 
 /// 路由变化（插拔耳机、连上蓝牙、拔掉线）：换设备等于换时钟域，
 /// 旧缓冲里的数据已经不能用了，必须丢掉并对齐。
+- (void)rb_onP2PSignal:(NSNotification *)note {
+  NSString *json = note.userInfo[@"json"];
+  if (![json isKindOfClass:[NSString class]] || json.length == 0) return;
+  FlutterMethodChannel *ch = _channel;
+  if (!ch) return;
+  dispatch_async(dispatch_get_main_queue(), ^{ [ch invokeMethod:@"p2pSignal" arguments:json]; });
+}
+
 - (void)rb_onRouteChange:(NSNotification *)note {
   NSInteger reason = 0;
   id r = note.userInfo[AVAudioSessionRouteChangeReasonKey];
@@ -1223,8 +1267,11 @@ static int rb_perm_int(void) {
     if (gap > _vpioDiagCapGapMaxMs) _vpioDiagCapGapMaxMs = gap;
   }
   _vpioDiagCapLastAt = cnow;
-  id engine = rb_zego_engine();
-  if (!engine) return;
+  // v5.0.24（M2）：走 P2P 时音频不经 Zego，直接合包发 AWDL。
+  // 采集仍是 VPIO 已做完 AEC/NS/AGC 的 float，转 int16 后原样送，不做压缩不降采样。
+  const BOOL p2pAudio = RbP2PAudioEnabled();
+  id engine = p2pAudio ? nil : rb_zego_engine();
+  if (!p2pAudio && !engine) return;
   if ((int)frames > _vpioCap16Cap) {
     int16_t *p = (int16_t *)realloc(_vpioCap16, (size_t)frames * sizeof(int16_t));
     if (!p) return;
@@ -1236,6 +1283,16 @@ static int rb_perm_int(void) {
     if (v > 0.999f) v = 0.999f;
     if (v < -0.999f) v = -0.999f;
     _vpioCap16[i] = (int16_t)(v * 32767.0f);
+  }
+  if (_vpioCapMute) {
+    memset(_vpioCap16, 0, (size_t)frames * sizeof(int16_t));
+  }
+  if (p2pAudio) {
+    RbP2PSendPCM(_vpioCap16, (int)frames);
+    _vpioCapCallbacks++;
+    _vpioCapBytes += (long)(frames * sizeof(int16_t));
+    [self vpioStatsTick];
+    return;
   }
   id param = rb_vpio_zego_param();
   if (!param) return;
@@ -1286,7 +1343,12 @@ static int rb_perm_int(void) {
   id param = rb_vpio_zego_param();
   int len = (int)(frames * sizeof(int16_t));
   BOOL fetched = NO;
-  if (engine && param) {
+  // v5.0.24（M2）：P2P 模式下从抖动缓冲取帧；取不到就留全零，
+  // 下面的断流淡出/重复上一帧（PLC）逻辑照旧接管，所以听感上是"音量掉了"而不是"啪"。
+  if (RbP2PAudioEnabled()) {
+    RbP2PPullPCM(_vpioRen16, (int)frames);
+    fetched = YES;
+  } else if (engine && param) {
     SEL sel = sel_registerName("fetchCustomAudioRenderPCMData:dataLength:param:");
     if ([engine respondsToSelector:sel]) {
       ((void (*)(id, SEL, unsigned char *, int, id))objc_msgSend)(

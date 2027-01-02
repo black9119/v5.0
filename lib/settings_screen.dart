@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 
 import 'b_call_screen.dart';
 import 'globals.dart';
+import 'p2p_service.dart';
 import 'pressable.dart';
 
 /// 隐藏设置页：选择设备角色（A / B）与端口，保存后长期生效
@@ -20,12 +21,35 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   String _role = 'A';
   String _port = '副号';
+  String _p2pRole = '';
+  bool _p2pConn = false;
+  int _p2pMs = 60;
 
   @override
   void initState() {
     super.initState();
     _role = Globals.currentRole == 'B' ? 'B' : 'A';
     _port = Globals.currentPort;
+    _syncP2P();
+  }
+
+  Future<void> _syncP2P() async {
+    await P2PService.instance.init();
+    if (!mounted) return;
+    setState(() {
+      _p2pRole = P2PService.instance.enabled ? P2PService.instance.role : '';
+      _p2pConn = P2PService.instance.connected;
+      _p2pMs = P2PService.instance.jitterMs;
+    });
+  }
+
+  Future<void> _setP2P(String r) async {
+    await P2PService.instance.setRole(r);
+    if (!mounted) return;
+    setState(() {
+      _p2pRole = P2PService.instance.enabled ? P2PService.instance.role : '';
+      _p2pConn = P2PService.instance.connected;
+    });
   }
 
   Future<void> _save() async {
@@ -73,6 +97,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
             'B',
             'B 端（控制方）',
             '常驻接听页等待来电，可接听、挂断、变声与发指令',
+          ),
+          const SizedBox(height: 22),
+          const Text(
+            '点对点通道（不走网络的通话）',
+            style: TextStyle(color: _grey, fontSize: 12),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: <Widget>[
+              Expanded(child: _p2pCard('', '关闭', '音频与信令都走普通方式')),
+              const SizedBox(width: 10),
+              Expanded(child: _p2pCard('A', 'A 端主动', '拨出方，负责发起连接')),
+              const SizedBox(width: 10),
+              Expanded(child: _p2pCard('B', 'B 端待连', '被叫方，等 A 端来连')),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            _p2pRole.isEmpty
+                ? '当前：关闭（走普通链路）'
+                : '当前：$_p2pRole 端 · ${_p2pConn ? "已连接" : "等待对方"} · 抖动缓冲 $_p2pMs ms',
+            style: TextStyle(
+              color: _p2pRole.isEmpty ? _grey : (_p2pConn ? const Color(0xFF34C759) : const Color(0xFFFF9500)),
+              fontSize: 12,
+            ),
           ),
           const SizedBox(height: 22),
           const Text(
@@ -148,6 +197,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _p2pCard(String role, String title, String desc) {
+    final bool selected = _p2pRole == role;
+    return Pressable(
+      onTap: () => _setP2P(role),
+      pressedScale: 0.96,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+        decoration: BoxDecoration(
+          color: _card,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: selected ? _blue : Colors.transparent, width: 1),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text(
+              title,
+              style: TextStyle(
+                color: Colors.black,
+                fontSize: 14,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(desc, style: const TextStyle(color: _grey, fontSize: 11, height: 1.3)),
+          ],
+        ),
       ),
     );
   }

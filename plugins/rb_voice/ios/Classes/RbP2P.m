@@ -6,6 +6,61 @@
 #define RB_P2P_TYPE_SIGNAL 2
 #define RB_P2P_SERVICE @"rbvoice-p2p"
 
+NSString *const RbP2PSignalNotification = @"RbP2PSignalNotification";
+
+// ==================== v5.0.24 音频参数 ====================
+// 48k / 16bit / 单声道，一帧 480 采样(10ms)，两帧合一个 20ms 的包。
+// 单声道 960 采样 = 1920B，加一份上一包冗余 = 3840B，50 包/秒 ≈ 1.5Mbps，
+// AWDL 几十 Mbps 完全吃得下，所以不做压缩、不降采样（客观音质零损失）。
+#define RB_AUDIO_RATE        48000
+#define RB_AUDIO_CHUNK       960     // 20ms
+#define RB_RING_FRAMES       65536   // 1.36s，2 的幂，靠掩码取模
+#define RB_RING_MASK         (RB_RING_FRAMES - 1)
+#define RB_TX_ACCUM_MAX      8192
+
+/// 抖动缓冲：单生产者（网络线程）/ 单消费者（音频线程）无锁环形缓冲。
+/// gW/gR 是单调递增的写/读计数，差值就是可用帧数。
+static int16_t gRxRing[RB_RING_FRAMES];
+static volatile int64_t gRxW = 0;
+static volatile int64_t gRxR = 0;
+/// 目标深度（帧）。60ms 起步，每断流一次 +20ms，120ms 封顶
+static volatile int32_t gJitterTarget = 2880;
+/// 是否已进入"正式播放"（攒够目标深度才开始，避免边播边断）
+static volatile int32_t gRxPlaying = 0;
+
+/// 发送侧累积缓冲 + 上一包冗余
+static int16_t gTxAccum[RB_TX_ACCUM_MAX];
+static int32_t gTxN = 0;
+static int16_t gTxPrev[RB_AUDIO_CHUNK];
+static int32_t gTxPrevN = 0;
+static uint32_t gTxSeq = 0;
+
+/// 统计（只在 5s 心跳里读，不参与实时判断）
+static volatile int32_t gStRxPkts = 0, gStRxLost = 0, gStTxPkts = 0, gStUnderruns = 0,
+                       gStDropOld = 0, gStBadPkt = 0;
+static int64_t gStLastRxW = 0;
+static uint32_t gStLastSeq = 0;
+static int32_t gStHasSeq = 0;
+
+/// 实时线程里写日志要节流（文件 IO 会拖音频线程）
+static BOOL rb_rt_log_due(double minGap) {
+  static double last = 0.0;
+  double now = CFAbsoluteTimeGetCurrent();
+  if (last > 0.0 && now - last < minGap) return NO;
+  last = now;
+  return YES;
+}
+
+static inline void rb_ring_push(const int16_t *src, int n) {
+  int64_t w = gRxW;
+  if (w - gRxR > RB_RING_FRAMES - n) {  // 满了：丢最旧的，保最新
+    gRxR = w - (RB_RING_FRAMES - n);
+    gStDropOld++;
+  }
+  for (int i = 0; i < n; i++) gRxRing[(w + i) & RB_RING_MASK] = src[i];
+  gRxW = w + n;
+}
+
 /// App 是沙盒进程，读写 /var/tmp 会被沙盒拦；日志与开关优先落在 App 自己容器的
 /// Documents 里（headless 直接跑二进制时 home=/var/mobile，仍回退 /var/tmp）
 static NSString *rb_p2p_home_dir(void) { return NSHomeDirectory() ?: @"/var/mobile"; }
@@ -122,6 +177,23 @@ static dispatch_queue_t gSendQ = nil;
   self.browser.delegate = self;
   [self.browser startBrowsingForPeers];
   RbP2PLog(@"start role=%@ name=%@ service=%@", self.role, name, RB_P2P_SERVICE);
+  // 音频统计只在心跳里读数，不放进音频实时线程
+  dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                              dispatch_get_main_queue());
+  dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
+                            5 * NSEC_PER_SEC, NSEC_PER_SEC);
+  RbP2P *__weak wself = self;
+  dispatch_source_set_event_handler(t, ^{
+    RbP2P *s2 = wself;
+    if (!s2) return;
+    int64_t avail = gRxW - gRxR;
+    RbP2PLog(@"stat rx=%d lost=%d tx=%d under=%d bad=%d old=%d depth=%dms target=%dms peers=%lu",
+             gStRxPkts, gStRxLost, gStTxPkts, gStUnderruns, gStBadPkt, gStDropOld,
+             (int)(avail * 1000 / RB_AUDIO_RATE), (int)(gJitterTarget * 1000 / RB_AUDIO_RATE),
+             (unsigned long)s2.session.connectedPeers.count);
+    gStRxPkts = gStRxLost = gStTxPkts = gStUnderruns = gStBadPkt = gStDropOld = 0;
+  });
+  dispatch_resume(t);
 }
 
 - (void)advertiser:(MCNearbyServiceAdvertiser *)advertiser
@@ -166,6 +238,13 @@ didReceiveInvitationFromPeer:(MCPeerID *)peerID
   if (state == MCSessionStateConnected) {
     self.retrying = NO;
     RbP2PLog(@"CONNECTED peers=%lu", (unsigned long)session.connectedPeers.count);
+    // 新链路清场：抖动缓冲回到 60ms，环形缓冲清空，序号从零对
+    gRxR = gRxW = 0;
+    gJitterTarget = 2880;
+    gRxPlaying = 0;
+    gTxSeq = 0;
+    gStHasSeq = 0;
+    gStRxPkts = gStRxLost = gStUnderruns = gStBadPkt = gStDropOld = 0;
     return;
   }
   if (state == MCSessionStateNotConnected && session.connectedPeers.count == 0) {
@@ -206,17 +285,72 @@ didReceiveInvitationFromPeer:(MCPeerID *)peerID
 
 - (void)session:(MCSession *)session didReceiveData:(NSData *)data fromPeer:(MCPeerID *)peerID {
   if (data.length < 1) return;
-  uint8_t type = ((const uint8_t *)data.bytes)[0];
+  const uint8_t *bp = (const uint8_t *)data.bytes;
+  uint8_t type = bp[0];
   if (type == RB_P2P_TYPE_AUDIO) {
-    self.rxAudio++;
-    if (self.rxAudio == 1 || self.rxAudio % 500 == 0) {
-      RbP2PLog(@"rx audio frames=%ld", (long)self.rxAudio);
+    // 包格式：[type][seq:u32][flags:u8][curLen:u16][prevLen:u16][cur PCM][prev PCM]
+    if (data.length < 1 + 4 + 1 + 2 + 2) {
+      gStBadPkt++;
+      return;
     }
+    uint32_t seq = 0;
+    uint16_t curLen = 0, prevLen = 0;
+    memcpy(&seq, bp + 1, 4);
+    memcpy(&curLen, bp + 6, 2);
+    memcpy(&prevLen, bp + 8, 2);
+    int need = 1 + 4 + 1 + 2 + 2 + curLen + prevLen;
+    if (data.length < need || curLen == 0) {
+      gStBadPkt++;
+      return;
+    }
+    const int16_t *cur = (const int16_t *)(bp + 10);
+    const int16_t *prev = curLen > 0 ? (const int16_t *)(bp + 10 + curLen) : NULL;
+    int curN = curLen / 2, prevN = prevLen / 2;
+
+    if (!gStHasSeq) {
+      gStHasSeq = 1;
+      gStLastSeq = seq;
+      rb_ring_push(cur, curN);
+      gStRxPkts++;
+      return;
+    }
+    uint32_t expect = gStLastSeq + 1;
+    if (seq == expect) {
+      rb_ring_push(cur, curN);
+      gStRxPkts++;
+    } else if (seq == gStLastSeq) {
+      // 乱序重复包，丢
+    } else if ((int32_t)(seq - gStLastSeq) > 1) {
+      // 中间缺包：本包携带的 prev 正好补上丢的那一包（丢 1 包时完全无损）
+      int gap = (int32_t)(seq - gStLastSeq) - 1;
+      if (gap == 1 && prev && prevN == curN) {
+        rb_ring_push(prev, prevN);
+      }
+      gStRxLost += gap;
+      rb_ring_push(cur, curN);
+      gStRxPkts++;
+    } else {
+      // 更早的迟到包，丢
+      gStBadPkt++;
+      return;
+    }
+    gStLastSeq = seq;
+    if (self.rxAudio == 0) RbP2PLog(@"rx audio 第一包 seq=%u len=%u+%u", seq, curLen, prevLen);
+    self.rxAudio++;
   } else if (type == RB_P2P_TYPE_SIGNAL) {
     self.rxSignal++;
-    NSString *s = [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(1, data.length - 1)]
-                                        encoding:NSUTF8StringEncoding];
+    NSString *s = [[NSString alloc]
+        initWithData:[data subdataWithRange:NSMakeRange(1, data.length - 1)]
+            encoding:NSUTF8StringEncoding];
     RbP2PLog(@"rx signal %@", s);
+    if (s.length > 0) {
+      // 投到主线程，由 RbVoicePlugin 转发给 Dart（不能在 MC 回调线程直接碰 MethodChannel）
+      dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:RbP2PSignalNotification
+                                                            object:nil
+                                                          userInfo:@{@"json" : s}];
+      });
+    }
   }
 }
 
@@ -268,4 +402,116 @@ void RbP2PSendRaw(uint8_t type, const void *bytes, int len) {
       RbP2PLog(@"tx signal len=%lu", (unsigned long)d.length);
     }
   });
+}
+
+// ==================== v5.0.24：M2 音频通道 / M3 信令桥 ====================
+
+BOOL RbP2PAudioEnabled(void) { return RbP2PFlag(); }
+
+/// 采集侧：累积到 20ms 就发一个包，并附带上一包做冗余。
+/// VAD 不做——电话场景对方必须听到连续底噪/环境音，"静音就不发包"会被听成断线。
+void RbP2PSendPCM(const int16_t *pcm, int frames) {
+  if (!pcm || frames <= 0) return;
+  if (!RbP2PConnected()) return;  // 没连上就攒着毫无意义，直接丢，避免延迟越积越大
+  int off = 0;
+  while (off < frames) {
+    int space = RB_TX_ACCUM_MAX - gTxN;
+    if (space <= 0) gTxN = 0;  // 病了就重置，不能让它卡死
+    int take = frames - off;
+    if (take > space) take = space;
+    memcpy(gTxAccum + gTxN, pcm + off, (size_t)take * sizeof(int16_t));
+    gTxN += take;
+    off += take;
+    while (gTxN >= RB_AUDIO_CHUNK) {
+      // 组包：[type][seq][flags][curLen][prevLen][cur][prev]
+      uint32_t seq = gTxSeq++;
+      uint16_t curLen = RB_AUDIO_CHUNK * 2;
+      uint16_t prevLen = (uint16_t)(gTxPrevN * 2);
+      uint8_t flags = 0;
+      NSMutableData *d = [NSMutableData dataWithCapacity:10 + curLen + prevLen];
+      uint8_t type = RB_P2P_TYPE_AUDIO;
+      [d appendBytes:&type length:1];
+      [d appendBytes:&seq length:4];
+      [d appendBytes:&flags length:1];
+      [d appendBytes:&curLen length:2];
+      [d appendBytes:&prevLen length:2];
+      [d appendBytes:gTxAccum length:curLen];
+      if (prevLen > 0) [d appendBytes:gTxPrev length:prevLen];
+
+      // 记住这一包，作为下一包的冗余
+      memcpy(gTxPrev, gTxAccum, (size_t)curLen);
+      gTxPrevN = RB_AUDIO_CHUNK;
+
+      gTxN -= RB_AUDIO_CHUNK;
+      if (gTxN > 0) memmove(gTxAccum, gTxAccum + RB_AUDIO_CHUNK, (size_t)gTxN * sizeof(int16_t));
+
+      RbP2P *p = [RbP2P shared];
+      MCSession *s = p.session;
+      if (s && s.connectedPeers.count > 0) {
+        NSArray *peers = [s.connectedPeers copy];
+        p.txAudio++;
+        gStTxPkts++;
+        // 音频包走 Unreliable：宁可丢一包（有冗余+PLC兜底），也不要 TCP 式重传把延迟顶起来
+        dispatch_async(gSendQ, ^{
+          [s sendData:d toPeers:peers withMode:MCSessionSendDataUnreliable error:nil];
+        });
+      }
+    }
+  }
+}
+
+int RbP2PPullPCM(int16_t *out, int frames) {
+  if (!out || frames <= 0) return 0;
+  int64_t avail = gRxW - gRxR;
+  // 积压超过 500ms 说明链路卡过一大截，继续播只会越拖越晚，直接掐掉只留 120ms
+  if (avail > RB_AUDIO_RATE / 2) {
+    gRxR = gRxW - 5760;
+    avail = 5760;
+    gStDropOld++;
+  }
+  if (!gRxPlaying) {
+    if (avail < gJitterTarget) return 0;  // 攒够目标深度再开播
+    gRxPlaying = 1;
+    if (rb_rt_log_due(1.0))
+      RbP2PLog(@"jitter 起播 depth=%lld 目标=%d", (long long)avail, gJitterTarget);
+  }
+  if (avail < frames) {
+    // 断流：这一帧交给调用方补静音/PLC；并把目标深度上调一档，下次多攒一点
+    gRxPlaying = 0;
+    gStUnderruns++;
+    if (gJitterTarget < 5760) gJitterTarget += 960;
+    if (rb_rt_log_due(1.0))
+      RbP2PLog(@"jitter 断流 target->%d underruns=%d", gJitterTarget, gStUnderruns);
+    return 0;
+  }
+  int64_t r = gRxR;
+  for (int i = 0; i < frames; i++) out[i] = gRxRing[(r + i) & RB_RING_MASK];
+  gRxR = r + frames;
+  return frames;
+}
+
+int RbP2PJitterFrames(void) { return gJitterTarget; }
+
+void RbP2PSendSignal(NSString *json) {
+  if (json.length == 0) return;
+  NSData *b = [json dataUsingEncoding:NSUTF8StringEncoding];
+  RbP2PSendRaw(RB_P2P_TYPE_SIGNAL, b.bytes, (int)b.length);
+}
+
+BOOL RbP2PSetRoleInFile(NSString *role) {
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *dir = [rb_p2p_home_dir() stringByAppendingPathComponent:@"Documents"];
+  if (![fm fileExistsAtPath:dir]) {
+    [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+  }
+  NSString *path = [dir stringByAppendingPathComponent:@"rb_p2p"];
+  NSString *t = [role stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+  if (t.length == 0) {
+    [fm removeItemAtPath:path error:nil];
+    RbP2PLog(@"role file removed");
+    return YES;
+  }
+  BOOL ok = [t writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  RbP2PLog(@"role file set %@ ok=%d path=%@", t, ok, path);
+  return ok;
 }

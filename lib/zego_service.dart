@@ -5,6 +5,7 @@ import 'package:rb_voice/rb_voice.dart';
 import 'package:zego_express_engine/zego_express_engine.dart';
 
 import 'globals.dart';
+import 'p2p_service.dart';
 
 /// Zego 语音房 + A/B 端信令
 ///
@@ -17,6 +18,14 @@ class ZegoService {
   ZegoService._internal();
 
   static const String _signalKey = 'call_signal';
+
+  /// 全局单例（信令从原生 P2P 通道回来时要能找到同一个对象）
+  static ZegoService get instance => _instance;
+
+  /// v5.0.24：P2P 模式。角色文件存在即为 true —— 此时音频走原生 VPIO+AWDL，
+  /// 信令走 RBP2P，Zego 一次都不初始化（不建引擎、不登录房间、不推不拉）。
+  /// 这样"控制中心和设置里看不到网络连接"才成立：Zego 只要 loginRoom 就会建长连接。
+  bool get p2pMode => P2PService.instance.enabled;
 
   /// v19 自检用：接听后先跑这么多秒「原声」（完全不启本机引擎），到点再切变声链路。
   /// 目的：在同一通电话里做 A/B 对照，一次就能证明「本机引擎在跑 → 收不到对方」。
@@ -96,6 +105,13 @@ class ZegoService {
 
   Future<void> init() async {
     if (_initialized) return;
+    if (p2pMode) {
+      // P2P 模式不碰 Zego（createEngine 就会拉起 SDK 网络栈）
+      _initialized = true;
+      diagStage = 'P2P 模式';
+      RbVoice.instance.logf('P2P 模式：跳过 Zego 初始化（角色=${P2PService.instance.role}）');
+      return;
+    }
     final ZegoEngineProfile profile = ZegoEngineProfile(
       Globals.zegoAppId,
       ZegoScenario.Communication,
@@ -304,7 +320,7 @@ class ZegoService {
   static int _lastSilentWarn = 0;
 
   Future<void> _play(String streamId) async {
-    if (streamId.isEmpty) return;
+    if (streamId.isEmpty || p2pMode) return;
     final int g = _playGen;
     if (_playingStreams.contains(streamId)) return;
     _playingStreams.add(streamId);
@@ -333,6 +349,7 @@ class ZegoService {
   }
 
   Future<void> _stopPlay(String streamId) async {
+    if (p2pMode) return;
     if (!_playingStreams.remove(streamId)) return;
     try {
       await ZegoExpressEngine.instance.stopPlayingStream(streamId);
@@ -345,6 +362,14 @@ class ZegoService {
 
   Future<void> loginRoom(String userId) async {
     await init();
+    if (p2pMode) {
+      _userId = userId;
+      _roomJoined = true;
+      _streamId = 'p2p_$userId';
+      RbVoice.instance
+          .logf('P2P 模式：跳过 loginRoom，身份=$userId 链路=${P2PService.instance.connected ? "已连" : "未连"}');
+      return;
+    }
     // 幂等：同一房间重复 loginRoom 会被 SDK 当成"先退再登"，正在推/拉的流
     // 会被掐断。页面重建、二次进入通话页都会走到这里，所以在这里挡住。
     if (_userId == userId && _roomJoined) {
@@ -392,6 +417,13 @@ class ZegoService {
   /// 并先等上游回调彻底返回，避免在 Zego 回调里重入原生 SDK。
   Future<void> startPublish() async {
     if (_publishing || _userId.isEmpty) return;
+    if (p2pMode) {
+      _publishing = true;
+      _streamId = 'p2p_$_userId';
+      diagStage = 'P2P 通话中';
+      await _startVpioForP2P();
+      return;
+    }
     final int pubGen = ++_publishGen;
     voiceModelLoadFailed = false;
     final String streamId = '${Globals.zegoRoomId}_$_userId';
@@ -594,8 +626,72 @@ class ZegoService {
     }
   }
 
+  /// P2P 模式下自己起 VPIO（不经过 Zego：没有 enableCustomAudioIO、没有推流）。
+  /// 采集→RbP2PSendPCM→AWDL；AWDL→抖动缓冲→VPIO 输出，整条链路都不碰网络。
+  Future<bool> _startVpioForP2P() async {
+    final double gain = Globals.speakerOn ? 1.5 : 1.0;
+    final bool agc = Globals.vpioDiagProfile != 7;
+    bool ok = false;
+    try {
+      ok = await RbVoice.instance.vpioStart(playGain: gain, agc: agc);
+    } catch (e) {
+      RbVoice.instance.logf('P2P 模式：VPIO 启动异常 $e');
+    }
+    _vpioCapture = ok;
+    _customCapture = ok;
+    _inlineCapture = false;
+    RbVoice.instance.logf(
+        'P2P 模式：VPIO 启动=${ok ? "成功" : "失败"} 增益=$gain 免提=${Globals.speakerOn} '
+        '链路=${P2PService.instance.connected ? "已连" : "未连"} '
+        '抖动目标=${P2PService.instance.jitterMs}ms');
+    return ok;
+  }
+
+  /// 静音：P2P 模式没有 Zego 可关，只能把采集帧清零（对方听到静音但链路不断）。
+  Future<void> setMuted(bool on) async {
+    if (p2pMode) {
+      try {
+        await RbVoice.instance.vpioSetMute(on);
+      } catch (_) {}
+      return;
+    }
+    try {
+      await ZegoExpressEngine.instance.muteMicrophone(on);
+    } catch (e) {
+      debugPrint('[Zego] muteMicrophone 失败: $e');
+    }
+  }
+
+  /// 原生 P2P 通道收到一条信令（JSON 原文）。
+  /// 分发规则与 _onRoomExtraInfoUpdate 完全一致，界面层不用区分信令从哪来。
+  void handleIncomingSignalJson(String json) {
+    final Map<String, dynamic>? data = _decode(json);
+    if (data == null) return;
+    if ((data['from'] ?? '').toString() == _userId) return;
+    if (data['type'] == 'command') {
+      onCommandReceived?.call((data['action'] ?? '').toString());
+    }
+    onSignalReceived?.call(data);
+  }
+
   Future<void> stopPublish() async {
     _publishGen++;
+    if (p2pMode) {
+      _publishing = false;
+      diagStage = '空闲';
+      Globals.speakerOn = false;
+      try {
+        await RbVoice.instance.vpioSetMute(false);
+      } catch (_) {}
+      try {
+        await RbVoice.instance.vpioStop();
+      } catch (_) {}
+      try {
+        await RbVoice.instance.setSpeaker(false);
+      } catch (_) {}
+      RbVoice.instance.logf('P2P 模式：停止通话，VPIO 已收');
+      return;
+    }
     if (!_publishing) {
       // 启动窗口内挂断：_publishing 还没置 true，但原生引擎可能已经启起来。
       // 只收采集，不碰 Zego 的推流状态（startPublish 恢复后凭 generation 中止）。
@@ -984,10 +1080,12 @@ class ZegoService {
   /// 压过插件自己会话里的 override=None（否则只调 Zego 在本 App 里不生效）。
   Future<void> setSpeaker(bool on) async {
     Globals.speakerOn = on;
-    try {
-      await ZegoExpressEngine.instance.setAudioRouteToSpeaker(on);
-    } catch (e) {
-      debugPrint('[Zego] setAudioRouteToSpeaker 失败: $e');
+    if (!p2pMode) {
+      try {
+        await ZegoExpressEngine.instance.setAudioRouteToSpeaker(on);
+      } catch (e) {
+        debugPrint('[Zego] setAudioRouteToSpeaker 失败: $e');
+      }
     }
     bool ok = false;
     try {
@@ -1134,6 +1232,11 @@ class ZegoService {
     final Map<String, dynamic> payload = Map<String, dynamic>.from(data);
     payload['id'] = DateTime.now().microsecondsSinceEpoch.toString();
     payload['from'] = _userId;
+    if (p2pMode) {
+      final bool ok = await P2PService.instance.send(payload);
+      if (!ok) RbVoice.instance.logf('P2P 信令未送出（对端未连）: ${payload['type']}');
+      return;
+    }
     await ZegoExpressEngine.instance.setRoomExtraInfo(
       Globals.zegoRoomId,
       _signalKey,
@@ -1148,6 +1251,12 @@ class ZegoService {
 
   Future<void> logoutRoom() async {
     if (_userId.isEmpty) return;
+    if (p2pMode) {
+      await stopPublish();
+      _userId = '';
+      _roomJoined = false;
+      return;
+    }
     await stopPublish();
     for (final String id in _playingStreams.toList()) {
       await _stopPlay(id);

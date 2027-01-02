@@ -25,6 +25,11 @@ class RbVoice {
   /// 后 8.6 分钟已经完全没变声，用户是靠"听着不对"猜出来的。
   void Function(String reason)? onVoiceFallback;
 
+  /// v5.0.24（M3）：P2P 通道收到对端信令的 JSON 原文。
+  /// 之前信令走 Zego setRoomExtraInfo，必须有房间、必须有网；
+  /// 搬到 AWDL 之后控制中心/设置里看不到任何联网痕迹也能拨通。
+  void Function(String json)? onP2PSignal;
+
   bool _hooked = false;
   Future<bool>? _warming;
 
@@ -107,6 +112,8 @@ class RbVoice {
       if (call.method == 'pcm') {
         final Uint8List? data = _asBytes(call.arguments);
         if (data != null) onPcm?.call(data);
+      } else if (call.method == 'p2pSignal') {
+        if (call.arguments is String) onP2PSignal?.call(call.arguments as String);
       } else if (call.method == 'voiceFallback') {
         final Object? arg = call.arguments;
         if (arg is String && arg.isNotEmpty) onVoiceFallback?.call(arg);
@@ -298,6 +305,43 @@ class RbVoice {
     } catch (_) {
       return false;
     }
+  }
+
+  /// P2P 模式下的静音：把采集帧清零（没有 Zego 可关麦克风）。
+  Future<void> vpioSetMute(bool on) {
+    return _channel
+        .invokeMethod<void>('vpioSetMute', <String, dynamic>{'on': on})
+        .catchError((Object _) => null);
+  }
+
+  /// 发一条 JSON 信令到对端（P2P 通道）。false = 当前没连上，信令丢了。
+  Future<bool> p2pSendSignal(String json) async {
+    await _hook();
+    final bool ok = await _channel
+        .invokeMethod<bool>('p2pSendSignal', json)
+        .then<bool>((bool? v) => v == true, onError: (Object _) => false);
+    return ok;
+  }
+
+  /// P2P 通道现状：enabled / connected / role / jitterMs
+  Future<Map<String, dynamic>> p2pStatus() async {
+    await _hook();
+    try {
+      final Map<Object?, Object?>? m =
+          await _channel.invokeMethod<Map<Object?, Object?>>('p2pStatus');
+      if (m == null) return <String, dynamic>{};
+      return m.map((Object? k, Object? v) => MapEntry<String, dynamic>(k.toString(), v));
+    } catch (_) {
+      return <String, dynamic>{};
+    }
+  }
+
+  /// 设定 P2P 角色：'A' / 'B' / ''（关闭）。写在 App 自己容器的 Documents/rb_p2p。
+  Future<bool> p2pSetRole(String role) async {
+    final bool ok = await _channel
+        .invokeMethod<bool>('p2pSetRole', role)
+        .then<bool>((bool? v) => v == true, onError: (Object _) => false);
+    return ok;
   }
 
   Future<void> stop() async {
