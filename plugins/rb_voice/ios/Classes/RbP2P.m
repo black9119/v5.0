@@ -172,6 +172,7 @@ BOOL RbP2PFlag(void) {
 @end
 
 static RbP2P *gP2P = nil;
+static volatile long gLastPeerState = 0;  // 0=未连 1=连接中 2=已连（MCSession 没有 state 属性，自己记）
 static dispatch_queue_t gSendQ = nil;
 static dispatch_source_t gStatTimer = nil;  // 5 秒统计心跳，必须存住（ARC 会回收局部变量）
 
@@ -224,7 +225,7 @@ static dispatch_source_t gStatTimer = nil;  // 5 秒统计心跳，必须存住�
     RbP2PLog(@"stat rx=%d lost=%d tx=%d under=%d bad=%d old=%d depth=%dms target=%dms peers=%lu state=%ld",
              gStRxPkts, gStRxLost, gStTxPkts, gStUnderruns, gStBadPkt, gStDropOld,
              (int)(avail * 1000 / RB_AUDIO_RATE), (int)(gJitterTarget * 1000 / RB_AUDIO_RATE),
-             (unsigned long)s2.session.connectedPeers.count, (long)s2.session.state);
+             (unsigned long)s2.session.connectedPeers.count, gLastPeerState);
     gStRxPkts = gStRxLost = gStTxPkts = gStUnderruns = gStBadPkt = gStDropOld = 0;
   });
   dispatch_resume(gStatTimer);
@@ -238,7 +239,7 @@ didReceiveInvitationFromPeer:(MCPeerID *)peerID
   // 直接 disconnected、从未进 connecting，怀疑 6P 会话里挂着陈旧对端所以一直拒绝。
   // 演示只有两台机，一律接受；重复邀请由 MCSession 自己幂等处理。
   RbP2PLog(@"invite-recv from %@ state=%ld peers=%lu role=%@",
-           peerID.displayName, (long)self.session.state,
+           peerID.displayName, gLastPeerState,
            (unsigned long)self.session.connectedPeers.count, self.role);
   NSUInteger have = self.session.connectedPeers.count;
   if (have > 0) {
@@ -272,8 +273,8 @@ didReceiveInvitationFromPeer:(MCPeerID *)peerID
       RbP2P *s2 = w;
       if (!s2) return;
       if (s2.session.connectedPeers.count > 0) return;
-      if (s2.session.state == MCSessionStateConnected) return;
-      RbP2PLog(@"invite-retry %@ (state=%ld)", peerID.displayName, (long)s2.session.state);
+      if (s2.session.connectedPeers.count > 0) return;
+      RbP2PLog(@"invite-retry %@ (state=%ld)", peerID.displayName, gLastPeerState);
       [s2.browser invitePeer:peerID toSession:s2.session withContext:nil timeout:8];
     });
   } else {
@@ -285,8 +286,8 @@ didReceiveInvitationFromPeer:(MCPeerID *)peerID
       RbP2P *s2 = w;
       if (!s2) return;
       if (s2.session.connectedPeers.count > 0) return;
-      if (s2.session.state == MCSessionStateConnected) return;
-      RbP2PLog(@"b-invite %@ (state=%ld)", peerID.displayName, (long)s2.session.state);
+      if (s2.session.connectedPeers.count > 0) return;
+      RbP2PLog(@"b-invite %@ (state=%ld)", peerID.displayName, gLastPeerState);
       [s2.browser invitePeer:peerID toSession:s2.session withContext:nil timeout:8];
     });
   }
@@ -311,6 +312,7 @@ didNotStartAdvertisingPeer:(NSError *)error {
   NSString *s = state == MCSessionStateConnected ? @"connected"
               : state == MCSessionStateConnecting ? @"connecting" : @"disconnected";
   RbP2PLog(@"state %@ -> %@", peerID.displayName, s);
+  gLastPeerState = (long)state;
   if (state == MCSessionStateConnected) {
     self.retrying = NO;
     RbP2PLog(@"CONNECTED peers=%lu state=%ld", (unsigned long)session.connectedPeers.count);
