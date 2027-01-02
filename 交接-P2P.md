@@ -227,3 +227,42 @@ VPIO 健康 采集回调=911 渲染回调=911 渲染静音=911   ← 10ms 一帧
 - CI run 53240779963 success（`5.0.27+28`），短链 https://aka.doubaocdn.com/s/7J5xa0mtvc
 - 桌面 `C:\Users\Administrator\Desktop\Runner-5.0.27+28-unsigned.ipa`（144MB，给 6 Plus 自签也用这份）
 - 设备上守护已换成 5.0.27+28，`launchctl list` 里 pid 一直在涨但内存不动
+
+## 2027-01-02 下午：6 Plus 签名入场 + 本机写文件异常
+
+### XR 单机长跑结论（已验完）
+- 5.0.27+28 守护形态：**33.5MB 连续 11 分钟零增长**（旧包同期 84.7MB 且仍在爬），采集/渲染各 66218 帧，回调间隔 max 11ms。
+- `kill -9` 后 launchd **40 秒内**拉起新实例（pid 43620），VPIO 立刻恢复，内存 41.2MB 5 分钟零增长 → `KeepAlive={SuccessfulExit:false}` + `ThrottleInterval 30` 生效。
+- 日志侧仍待观察：`voice.log` 2MB 滚动（当时 1.05MB，未亲眼看到 `.1` 出现）。
+
+### 6 Plus（B 端）现状
+- iPhone7,1 / iOS 12.5.7 / UDID `1a233cef2a55017a2bc738f58913ca10c549b2f9` / BuildVersion 16H81 / 未越狱。
+- `pymobiledevice3 apps list` 里**没有** `com.example.iosVoiceCall`，即从未装过我们的包。
+- 非越狱 ⇒ 只能签名安装（无 ldid/免签路径）。
+
+### Sideloadly 两道坎（v0.80，路径 `C:\Users\Administrator\AppData\Local\Sideloadly\sideloadly.exe`）
+1) **apptokens -80046 / hsc 400**：`Since 2026-10-21 Apple issues app tokens only to Mac-type anisette`。当时走的是 Fake2，而 Fake2 的数据包 `https://sideloadly.io/anis-64.zip`（76MB）由它自带下载器下到一半被 reset（`fakeAnis code 22`）；我单机 `Invoke-WebRequest` 下同 URL 是 200 OK，说明是它自己的下载栈问题。
+   - 该机 `%LOCALAPPDATA%\Sideloadly\an\` 里已有 **176MB** 的 Apple Application Support（iTunesCore/CoreFP/ApplePushService…），那就是 Sideloadly 的 **Local / iTunes 型 anisette**，属于 Mac 型 → 在 Settings 里把 Anisette 从 Fake2 改成 **iTunes/Local** 后 apptoken 这一关就过了。
+2) **Signing failed (code -72): sync output ipa: …sideloadly-Kyjvlo-电话.ipa（已到文件结尾，os error 38）**：临时输出名里带中文显示名（CFBundleDisplayName=电话）。
+
+### 关键发现：这台 Windows 对大文件「写-刷盘」会偶发 EOF
+同一症状（`已到文件结尾 / system_error=38`）在三个互不相干的组件上出现：
+- Sideloadly 签名输出 ipa（Temp 下 ~150MB）
+- PowerShell `Compress-Archive` 写 28KB zip（Dispose 时炸）
+- `FileBatchUpload` 上传 50MB ipa（flush temporary file failed）
+- 小文件、144MB **下载** 都正常；C 盘 158GB 空闲、无第三方杀软、内存 17.5GB 空闲。
+⇒ 高度怀疑网吧还原卡的写过滤/磁盘层问题，不是工具本身。**重启后再观察一次**；若复现，改在别的 Windows 机器上签名，或走云主机+其他签名路线。
+- 附带教训：这台机的 sandbox python 3.13 读 144MB 大 zip 会**无声硬崩**（exit 0x81000026，无 traceback），改 zip/打包一律用 .NET（`System.IO.Compression.ZipFile`）或 PowerShell 原语。
+
+### 已备份到云主机（重启不丢）
+- 脚本与配置：`/home/user/ab5/backup/nc1/_bk_nc1/`（dev.py/fr.py/xr.py/tunnel.py/mk_ipa.py/mkmeta.py/scan_log.py/scan2.py + `sh/` 31 个脚本 + `files/` 7 个 plist），源包 `backup/newchat1-scripts.zip`（短链 `https://aka.doubaocdn.com/s/v9JvwNb2pH`）。
+- 精简包：`/home/user/ab5/out_p8/Runner-5.0.27+28-lite.ipa`（122.9MB，去掉 `meanvc2/` 的 28 个文件；B 端不变声用不到）。
+- 完整包仍在：`out_p8/Runner-unsigned-ipa-ios12/Runner.ipa`（144,270,185B），短链 `https://aka.doubaocdn.com/s/7J5xa0mtvc`。
+- 本机桌面残留（重启即失效）：`newchat1-scripts.zip`、`Runner-5.0.27+28-lite.ipa`(50.1MB，与本机 .NET 压缩产物，体积偏小可忽略)、`Runner-5.0.27+28-ascii.ipa`(未生成成功)。
+
+### 重启后接着做（顺序）
+1. 重装 Sideloadly（`https://sideloadly.io/SideloadlySetup64.exe`）→ Settings 里 Anisette = **iTunes**。
+2. 从云主机取 `Runner-5.0.27+28-lite.ipa` 签名装 6P（Apple ID + 双重认证要用户自己输）。
+3. 装好后 6P 进 App 选 **B 端（控制端）**；XR 侧守护已默认 A 端。
+4. 双机联通看 `Documents/rbp2p.log` 的 `peers` 是否 0→1，人声双向，iOS 12 上 VPIO 是否起得来。
+5. 若仍报 `os error 38`：换成另一台 Windows 签名，别在这台机耗。

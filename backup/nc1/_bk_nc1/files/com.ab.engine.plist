@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.ab.engine</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/var/containers/Bundle/Application/26DC5953-CED8-4899-98E8-DB1FD1AAC0CE/Runner.app/Runner</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>AB_HEADLESS</key>
+        <string>1</string>
+    </dict>
+    <key>WorkingDirectory</key>
+    <string>/var/containers/Bundle/Application/26DC5953-CED8-4899-98E8-DB1FD1AAC0CE/Runner.app</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <!-- 只在"异常退出"（崩溃/被杀）时自动拉起；自己正常退出就不管，
+         避免写错版本时变成无限重启风暴。配 ThrottleInterval 30 兜住频率。 -->
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>StandardOutPath</key>
+    <string>/var/tmp/ab_engine.out</string>
+    <key>StandardErrorPath</key>
+    <string>/var/tmp/ab_engine.out</string>
+</dict>
+</plist>
