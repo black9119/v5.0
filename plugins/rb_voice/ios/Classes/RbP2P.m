@@ -130,6 +130,9 @@ void RbP2PLog(NSString *fmt, ...) {
   NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
   va_end(ap);
   rb_p2p_append(msg);
+  // 2027-01-02：同时写系统日志。iPhone 6 Plus 未越狱，容器里的 rbp2p.log 拿不到，
+  // 之前 6P 侧完全瞎跑（发现到了却连不上，看不出是被拒还是没收到）。NSLog 一行就能查。
+  NSLog(@"[RbP2P] %@", msg);
 }
 
 /// 音频回调每 10ms 都会问一次"是不是 P2P 模式"，所以这里绝对不能分配对象：
@@ -231,10 +234,24 @@ static dispatch_source_t gStatTimer = nil;  // 5 秒统计心跳，必须存住�
 didReceiveInvitationFromPeer:(MCPeerID *)peerID
        withContext:(NSData *)context
  invitationHandler:(void (^)(BOOL, MCSession *))invitationHandler {
-  BOOL accept = (self.session.connectedPeers.count == 0);
-  RbP2PLog(@"invite from %@ accept=%d connected=%lu", peerID.displayName, accept,
-            (unsigned long)self.session.connectedPeers.count);
-  invitationHandler(accept, self.session);
+  // 2027-01-02：以前是 connectedPeers.count == 0 才接受。实测 XR 侧邀请后
+  // 直接 disconnected、从未进 connecting，怀疑 6P 会话里挂着陈旧对端所以一直拒绝。
+  // 演示只有两台机，一律接受；重复邀请由 MCSession 自己幂等处理。
+  NSUInteger have = self.session.connectedPeers.count;
+  if (have > 0) {
+    RbP2PLog(@"invite from %@：会话里已有 %lu 个对端（可能已陈旧），仍接受",
+             peerID.displayName, (unsigned long)have);
+  } else {
+    RbP2PLog(@"invite from %@：会话空闲，接受", peerID.displayName);
+  }
+  invitationHandler(YES, self.session);
+}
+
+- (void)session:(MCSession *)session didReceiveCertificate:(NSArray *)certificate
+        fromPeer:(MCPeerID *)peerID certificateHandler:(void (^)(BOOL))certificateHandler {
+  RbP2PLog(@"cert req from %@ certs=%lu -> accept", peerID.displayName,
+           (unsigned long)certificate.count);
+  if (certificateHandler) certificateHandler(YES);
 }
 
 - (void)browser:(MCNearbyServiceBrowser *)browser foundPeer:(MCPeerID *)peerID
