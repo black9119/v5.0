@@ -1,48 +1,63 @@
 #import "RbP2P.h"
-#import <MultipeerConnectivity/MultipeerConnectivity.h>
+#import <Foundation/Foundation.h>
+#import <ifaddrs.h>
+#import <arpa/inet.h>
+#import <netinet/in.h>
+#import <sys/socket.h>
 #import <sys/stat.h>
+#import <unistd.h>
+#import <fcntl.h>
+#import <errno.h>
+#import <string.h>
 
+// ==================== 5.1.0：传输层从 MPC 换成自研 UDP ====================
+// 2027-01-02 实测结论：iOS 18 的 MultipeerConnectivity 与 iOS 12 完全不互通——
+//   A(18) 发起邀请：抓包 0 个包发往对端，只有 mDNS 解析往返，MPC 内部 20s "Invite timeout"；
+//   B(12) 发起邀请：6P 发 SYN，XR 回 SYN+ACK 紧跟 RST，握手后立刻被掐。
+// 两边都失败，且与网段、TCC 授权无关（前台 App 形态同样不通）。苹果 2026 已弃用 MPC。
+// 所以这里彻底不用 MPC：Bonjour 发布/浏览（NSNetService）做发现，音频/信令直接走 UDP 单播。
+// 好处：与 iOS 版本无关；重连、超时、分片、学习对端地址全部自己控制，不再有黑盒。
+
+#define RB_P2P_TYPE_HELLO  0
 #define RB_P2P_TYPE_AUDIO  1
 #define RB_P2P_TYPE_SIGNAL 2
-#define RB_P2P_SERVICE @"rbvoice-p2p"
+
+#define RB_UDP_PORT_A      47820
+#define RB_UDP_PORT_B      47821
+#define RB_BONJOUR_TYPE    @"_rbvoice-p2p._udp."
+#define RB_HDR             8      // magic[2] pktId[2] idx[1] total[1] len[2]
+#define RB_CHUNK           1200   // 单个 UDP 分片负载，留足 MTU 余量
+#define RB_MAX_PAYLOAD     4096
+#define RB_RX_SLOTS        8
+#define RB_PEER_TIMEOUT    3.0    // 3 秒没收到对端任何包就判掉线
 
 NSString *const RbP2PSignalNotification = @"RbP2PSignalNotification";
 
-// ==================== v5.0.24 音频参数 ====================
+// ==================== v5.0.24 音频参数（保持不变） ====================
 // 48k / 16bit / 单声道，一帧 480 采样(10ms)，两帧合一个 20ms 的包。
-// 单声道 960 采样 = 1920B，加一份上一包冗余 = 3840B，50 包/秒 ≈ 1.5Mbps，
-// AWDL 几十 Mbps 完全吃得下，所以不做压缩、不降采样（客观音质零损失）。
 #define RB_AUDIO_RATE        48000
 #define RB_AUDIO_CHUNK       960     // 20ms
-#define RB_RING_FRAMES       65536   // 1.36s，2 的幂，靠掩码取模
+#define RB_RING_FRAMES       65536
 #define RB_RING_MASK         (RB_RING_FRAMES - 1)
 #define RB_TX_ACCUM_MAX      8192
 
-/// 抖动缓冲：单生产者（网络线程）/ 单消费者（音频线程）无锁环形缓冲。
-/// gW/gR 是单调递增的写/读计数，差值就是可用帧数。
 static int16_t gRxRing[RB_RING_FRAMES];
 static volatile int64_t gRxW = 0;
 static volatile int64_t gRxR = 0;
-/// 目标深度（帧）。60ms 起步，每断流一次 +20ms，120ms 封顶
 static volatile int32_t gJitterTarget = 2880;
-/// 是否已进入"正式播放"（攒够目标深度才开始，避免边播边断）
 static volatile int32_t gRxPlaying = 0;
 
-/// 发送侧累积缓冲 + 上一包冗余
 static int16_t gTxAccum[RB_TX_ACCUM_MAX];
 static int32_t gTxN = 0;
 static int16_t gTxPrev[RB_AUDIO_CHUNK];
 static int32_t gTxPrevN = 0;
 static uint32_t gTxSeq = 0;
 
-/// 统计（只在 5s 心跳里读，不参与实时判断）
 static volatile int32_t gStRxPkts = 0, gStRxLost = 0, gStTxPkts = 0, gStUnderruns = 0,
                        gStDropOld = 0, gStBadPkt = 0;
-static int64_t gStLastRxW = 0;
 static uint32_t gStLastSeq = 0;
 static int32_t gStHasSeq = 0;
 
-/// 实时线程里写日志要节流（文件 IO 会拖音频线程）
 static BOOL rb_rt_log_due(double minGap) {
   static double last = 0.0;
   double now = CFAbsoluteTimeGetCurrent();
@@ -53,7 +68,7 @@ static BOOL rb_rt_log_due(double minGap) {
 
 static inline void rb_ring_push(const int16_t *src, int n) {
   int64_t w = gRxW;
-  if (w - gRxR > RB_RING_FRAMES - n) {  // 满了：丢最旧的，保最新
+  if (w - gRxR > RB_RING_FRAMES - n) {
     gRxR = w - (RB_RING_FRAMES - n);
     gStDropOld++;
   }
@@ -61,12 +76,8 @@ static inline void rb_ring_push(const int16_t *src, int n) {
   gRxW = w + n;
 }
 
-/// App 是沙盒进程，读写 /var/tmp 会被沙盒拦；日志与开关优先落在 App 自己容器的
-/// Documents 里（headless 直接跑二进制时 home=/var/mobile，仍回退 /var/tmp）
+// ==================== 日志 / 角色文件（沿用） ====================
 static NSString *rb_p2p_home_dir(void) {
-  // Root 守护形态下 NSHomeDirectory() 是 /var/root（不可写），兄弟日志 rb_flog 用的是
-  // NSSearchPathForDirectoriesInDomains —— 它无论谁拉起都解析到 App 自己容器的 Documents。
-  // 这里跟着用同一个 API，保证可见 App 与无界面守护写的是同一份 rb_p2p / rbp2p.log。
   static NSString *cached = nil;
   static dispatch_once_t once;
   dispatch_once(&once, ^{
@@ -96,7 +107,6 @@ static NSString *rb_p2p_log_path(void) {
   return cached;
 }
 
-/// 日志滚动：超过 2MB 改名 .1（只留一份）。P2P 长期挂着跑，日志不能无限涨。
 static void rb_p2p_rotate(NSString *path) {
   NSFileManager *fm = [NSFileManager defaultManager];
   NSDictionary *attr = [fm attributesOfItemAtPath:path error:nil];
@@ -130,15 +140,9 @@ void RbP2PLog(NSString *fmt, ...) {
   NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
   va_end(ap);
   rb_p2p_append(msg);
-  // 2027-01-02：同时写系统日志。iPhone 6 Plus 未越狱，容器里的 rbp2p.log 拿不到，
-  // 之前 6P 侧完全瞎跑（发现到了却连不上，看不出是被拒还是没收到）。NSLog 一行就能查。
   NSLog(@"[RbP2P] %@", msg);
 }
 
-/// 音频回调每 10ms 都会问一次"是不是 P2P 模式"，所以这里绝对不能分配对象：
-/// 实时线程没有 autorelease pool，每次 stringByAppendingPathComponent 造出来的
-/// autoreleased NSString 都会永久泄漏（实测涨 6MB/分钟，两小时就能把守护撑爆）。
-/// 改成路径只拼一次、结果缓存起来，只有"还没启用"时才最多每 2 秒回查一次。
 BOOL RbP2PFlag(void) {
   static NSString *inDoc = nil;
   static BOOL enabled = NO;
@@ -156,233 +160,128 @@ BOOL RbP2PFlag(void) {
   return NO;
 }
 
-@interface RbP2P : NSObject <MCSessionDelegate, MCNearbyServiceAdvertiserDelegate, MCNearbyServiceBrowserDelegate>
-@property (nonatomic, strong) MCPeerID *me;
-@property (nonatomic, strong) MCSession *session;
-@property (nonatomic, strong) MCNearbyServiceAdvertiser *advertiser;
-@property (nonatomic, strong) MCNearbyServiceBrowser *browser;
-@property (nonatomic, strong) NSString *role;
-@property (nonatomic, strong) NSMutableDictionary<NSString *, MCPeerID *> *found;
-@property (nonatomic, assign) NSInteger rxAudio;
-@property (nonatomic, assign) NSInteger txAudio;
-@property (nonatomic, assign) NSInteger rxSignal;
-@property (nonatomic, assign) NSInteger txSignal;
-@property (nonatomic, strong) MCPeerID *lastPeer;
-@property (nonatomic, assign) BOOL retrying;
-@end
+// ==================== UDP 传输 ====================
+static int gSock = -1;
+static int gPort = 0;
+static dispatch_queue_t gNetQ = nil;
+static dispatch_source_t gRxSrc = nil;
+static dispatch_source_t gTick = nil;
+static dispatch_source_t gStatTimer = nil;
 
-static RbP2P *gP2P = nil;
-static volatile long gLastPeerState = 0;  // 0=未连 1=连接中 2=已连（MCSession 没有 state 属性，自己记）
-static dispatch_queue_t gSendQ = nil;
-static dispatch_source_t gStatTimer = nil;  // 5 秒统计心跳，必须存住（ARC 会回收局部变量）
+static struct sockaddr_in gPeer;
+static volatile int32_t gPeerKnown = 0;
+static volatile int32_t gConnected = 0;
+static volatile double gLastRx = 0.0;
+static volatile int32_t gTxAudio = 0, gRxAudio = 0, gRxSignal = 0;
 
-@implementation RbP2P
+// 分片重组（只在网络串行队列里用，不需要锁）
+typedef struct {
+  int used;
+  uint16_t pktId;
+  int total;
+  int got;
+  int len;
+  uint8_t map;
+  double t;
+  uint8_t buf[RB_MAX_PAYLOAD];
+} rb_rx_slot;
+static rb_rx_slot gSlots[RB_RX_SLOTS];
+static uint16_t gTxPktId = 1;
+static uint32_t gRxUdpPkts = 0, gRxUdpBad = 0, gRxLostFrag = 0;
 
-+ (instancetype)shared {
-  static dispatch_once_t once;
-  dispatch_once(&once, ^{
-    gP2P = [[RbP2P alloc] init];
-    gP2P.found = [NSMutableDictionary dictionary];
-    gSendQ = dispatch_queue_create("rb.p2p.send", DISPATCH_QUEUE_SERIAL);
-  });
-  return gP2P;
-}
-
-- (void)startWithRole:(NSString *)role {
-  if (self.session) return;
-  self.role = role ?: @"A";
-  NSString *uuid = [[NSUUID UUID] UUIDString];
-  NSString *name = [NSString stringWithFormat:@"rbp2p-%@-%@", self.role,
-                    [uuid substringToIndex:6]];
-  self.me = [[MCPeerID alloc] initWithDisplayName:name];
-  self.session = [[MCSession alloc] initWithPeer:self.me
-                                securityIdentity:nil
-                            encryptionPreference:MCEncryptionNone];
-  self.session.delegate = self;
-  // 两端都既广播又浏览：谁先发现谁就连，简单可靠，重复连接由状态机挡掉
-  self.advertiser = [[MCNearbyServiceAdvertiser alloc] initWithPeer:self.me
-                                                     discoveryInfo:@{@"role": self.role}
-                                                       serviceType:RB_P2P_SERVICE];
-  self.advertiser.delegate = self;
-  [self.advertiser startAdvertisingPeer];
-  self.browser = [[MCNearbyServiceBrowser alloc] initWithPeer:self.me
-                                                  serviceType:RB_P2P_SERVICE];
-  self.browser.delegate = self;
-  [self.browser startBrowsingForPeers];
-  RbP2PLog(@"start role=%@ name=%@ service=%@ enc=none", self.role, name, RB_P2P_SERVICE);
-  // 音频统计只在心跳里读数，不放进音频实时线程
-  // 注意：dispatch_source_t 在 ARC 下是对象，必须存在静态变量里；局部变量会在方法返回时
-  // 被释放，定时器直接消失（曾经就是这样导致 rbp2p.log 里一条 stat 都没有）。
-  gStatTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
-                                      dispatch_get_main_queue());
-  dispatch_source_set_timer(gStatTimer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
-                            5 * NSEC_PER_SEC, NSEC_PER_SEC);
-  RbP2P *__weak wself = self;
-  dispatch_source_set_event_handler(gStatTimer, ^{
-    RbP2P *s2 = wself;
-    if (!s2) return;
-    int64_t avail = gRxW - gRxR;
-    RbP2PLog(@"stat rx=%d lost=%d tx=%d under=%d bad=%d old=%d depth=%dms target=%dms peers=%lu state=%ld",
-             gStRxPkts, gStRxLost, gStTxPkts, gStUnderruns, gStBadPkt, gStDropOld,
-             (int)(avail * 1000 / RB_AUDIO_RATE), (int)(gJitterTarget * 1000 / RB_AUDIO_RATE),
-             (unsigned long)s2.session.connectedPeers.count, gLastPeerState);
-    gStRxPkts = gStRxLost = gStTxPkts = gStUnderruns = gStBadPkt = gStDropOld = 0;
-  });
-  dispatch_resume(gStatTimer);
-}
-
-- (void)advertiser:(MCNearbyServiceAdvertiser *)advertiser
-didReceiveInvitationFromPeer:(MCPeerID *)peerID
-       withContext:(NSData *)context
- invitationHandler:(void (^)(BOOL, MCSession *))invitationHandler {
-  // 2027-01-02：以前是 connectedPeers.count == 0 才接受。实测 XR 侧邀请后
-  // 直接 disconnected、从未进 connecting，怀疑 6P 会话里挂着陈旧对端所以一直拒绝。
-  // 演示只有两台机，一律接受；重复邀请由 MCSession 自己幂等处理。
-  RbP2PLog(@"invite-recv from %@ state=%ld peers=%lu role=%@",
-           peerID.displayName, gLastPeerState,
-           (unsigned long)self.session.connectedPeers.count, self.role);
-  NSUInteger have = self.session.connectedPeers.count;
-  if (have > 0) {
-    RbP2PLog(@"invite from %@：会话里已有 %lu 个对端（可能已陈旧），仍接受",
-             peerID.displayName, (unsigned long)have);
-  } else {
-    RbP2PLog(@"invite from %@：会话空闲，接受", peerID.displayName);
+static NSString *rb_own_ipv4(void) {
+  struct ifaddrs *ifs = NULL;
+  NSString *fallback = nil;
+  if (getifaddrs(&ifs) != 0) return nil;
+  for (struct ifaddrs *p = ifs; p; p = p->ifa_next) {
+    if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
+    struct sockaddr_in *sin = (struct sockaddr_in *)p->ifa_addr;
+    char ip[64] = {0};
+    if (!inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof ip)) continue;
+    if (strncmp(ip, "127.", 4) == 0) continue;
+    if (strncmp(ip, "169.254.", 8) == 0) continue;
+    NSString *s = [NSString stringWithUTF8String:ip];
+    if (p->ifa_name && strcmp(p->ifa_name, "en0") == 0) {
+      fallback = s;  // en0 优先
+      break;
+    }
+    if (!fallback) fallback = s;
   }
-  invitationHandler(YES, self.session);
+  freeifaddrs(ifs);
+  return fallback;
 }
 
-- (void)browser:(MCNearbyServiceBrowser *)browser foundPeer:(MCPeerID *)peerID
-  withDiscoveryInfo:(NSDictionary<NSString *, NSString *> *)info {
-  NSString *peerRole = info[@"role"];
-  RbP2PLog(@"found %@ role=%@", peerID.displayName, peerRole ?: @"?");
-  // 同角色（两台 A / 两台 B）永远连不出结果，还会互相抢邀请把状态机搅乱，直接跳过
-  if (peerRole.length > 0 && [peerRole isEqualToString:self.role]) {
-    RbP2PLog(@"skip same-role %@", peerID.displayName);
+static void rb_set_peer(NSString *ip, int port, const char *why) {
+  if (ip.length == 0 || port <= 0) return;
+  struct sockaddr_in sin;
+  memset(&sin, 0, sizeof sin);
+  sin.sin_family = AF_INET;
+  sin.sin_port = htons((uint16_t)port);
+  if (inet_pton(AF_INET, ip.UTF8String, &sin.sin_addr) != 1) return;
+  if (gPeerKnown && sin.sin_addr.s_addr == gPeer.sin_addr.s_addr &&
+      sin.sin_port == gPeer.sin_port) {
     return;
   }
-  self.found[peerID.displayName] = peerID;
-  self.lastPeer = peerID;
-  if (self.session.connectedPeers.count > 0) return;
-  // A 端主动邀请；B 端等着被邀，避免两边同时邀请撞车
-  if ([self.role isEqualToString:@"A"]) {
-    RbP2PLog(@"invite %@", peerID.displayName);
-    [browser invitePeer:peerID toSession:self.session withContext:nil timeout:8];
-    RbP2P *__weak w = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-      RbP2P *s2 = w;
-      if (!s2) return;
-      if (s2.session.connectedPeers.count > 0) return;
-      if (s2.session.connectedPeers.count > 0) return;
-      RbP2PLog(@"invite-retry %@ (state=%ld)", peerID.displayName, gLastPeerState);
-      [s2.browser invitePeer:peerID toSession:s2.session withContext:nil timeout:8];
-    });
-  } else {
-    // B 端多一条腿：以前 B 只等被邀，A 的邀请一旦丢包就永远连不上。
-    // 3 秒后还没连上，B 也主动邀一次 A。
-    RbP2P *__weak w = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-      RbP2P *s2 = w;
-      if (!s2) return;
-      if (s2.session.connectedPeers.count > 0) return;
-      if (s2.session.connectedPeers.count > 0) return;
-      RbP2PLog(@"b-invite %@ (state=%ld)", peerID.displayName, gLastPeerState);
-      [s2.browser invitePeer:peerID toSession:s2.session withContext:nil timeout:8];
-    });
+  gPeer = sin;
+  gPeerKnown = 1;
+  RbP2PLog(@"peer set %@:%d (%s)", ip, port, why);
+}
+
+static void rb_send_payload(const uint8_t *buf, int len) {
+  if (gSock < 0 || !gPeerKnown || len <= 0 || len > RB_MAX_PAYLOAD) return;
+  uint8_t dgram[RB_HDR + RB_CHUNK];
+  int total = (len + RB_CHUNK - 1) / RB_CHUNK;
+  if (total > 255) total = 255;
+  uint16_t pktId = gTxPktId++;
+  for (int i = 0; i < total; i++) {
+    int off = i * RB_CHUNK;
+    int n = len - off;
+    if (n > RB_CHUNK) n = RB_CHUNK;
+    dgram[0] = 'R';
+    dgram[1] = 'B';
+    memcpy(dgram + 2, &pktId, 2);
+    dgram[4] = (uint8_t)i;
+    dgram[5] = (uint8_t)total;
+    uint16_t plen = (uint16_t)n;
+    memcpy(dgram + 6, &plen, 2);
+    memcpy(dgram + RB_HDR, buf + off, n);
+    ssize_t sent = sendto(gSock, dgram, RB_HDR + n, 0, (struct sockaddr *)&gPeer, sizeof gPeer);
+    if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+      if (rb_rt_log_due(2.0)) RbP2PLog(@"!! sendto errno=%d", errno);
+    }
   }
 }
 
-- (void)advertiser:(MCNearbyServiceAdvertiser *)advertiser
-didNotStartAdvertisingPeer:(NSError *)error {
-  RbP2PLog(@"!! advertiser start failed: %@", error.localizedDescription);
-}
-
-- (void)browser:(MCNearbyServiceBrowser *)browser didNotStartBrowsingForPeers:(NSError *)error {
-  RbP2PLog(@"!! browser start failed: %@", error.localizedDescription);
-}
-
-- (void)browser:(MCNearbyServiceBrowser *)browser lostPeer:(MCPeerID *)peerID {
-  RbP2PLog(@"lost %@", peerID.displayName);
-  [self.found removeObjectForKey:peerID.displayName];
-}
-
-- (void)session:(MCSession *)session peer:(MCPeerID *)peerID
- didChangeState:(MCSessionState)state {
-  NSString *s = state == MCSessionStateConnected ? @"connected"
-              : state == MCSessionStateConnecting ? @"connecting" : @"disconnected";
-  RbP2PLog(@"state %@ -> %@", peerID.displayName, s);
-  gLastPeerState = (long)state;
-  if (state == MCSessionStateConnected) {
-    self.retrying = NO;
-    RbP2PLog(@"CONNECTED peers=%lu state=%ld", (unsigned long)session.connectedPeers.count);
-    // 新链路清场：抖动缓冲回到 60ms，环形缓冲清空，序号从零对
-    gRxR = gRxW = 0;
-    gJitterTarget = 2880;
-    gRxPlaying = 0;
-    gTxSeq = 0;
-    gStHasSeq = 0;
-    gStRxPkts = gStRxLost = gStUnderruns = gStBadPkt = gStDropOld = 0;
-    return;
-  }
-  if (state == MCSessionStateNotConnected && session.connectedPeers.count == 0) {
-    [self scheduleReconnect];
+static void rb_send_hello(void) {
+  uint8_t dgram[RB_HDR];
+  dgram[0] = 'R';
+  dgram[1] = 'B';
+  uint16_t pktId = gTxPktId++;
+  memcpy(dgram + 2, &pktId, 2);
+  dgram[4] = 0;
+  dgram[5] = 1;
+  uint16_t plen = 0;
+  memcpy(dgram + 6, &plen, 2);
+  if (gSock >= 0 && gPeerKnown) {
+    sendto(gSock, dgram, RB_HDR, 0, (struct sockaddr *)&gPeer, sizeof gPeer);
   }
 }
 
-/// AWDL 很容易掉（切飞行、Wi-Fi 图标变灰、两台机离远一点）。以前掉线后再也不重启发现，
-/// 演示到一半就永久哑掉；这里重启广播/浏览并按需重邀一次。
-- (void)scheduleReconnect {
-  if (self.retrying) return;
-  self.retrying = YES;
-  RbP2PLog(@"schedule reconnect");
-  RbP2P *__weak w = self;
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
-                 dispatch_get_main_queue(), ^{
-    RbP2P *s = w;
-    if (!s) return;
-    [s.advertiser stopAdvertisingPeer];
-    [s.browser stopBrowsingForPeers];
-    [s.advertiser startAdvertisingPeer];
-    [s.browser startBrowsingForPeers];
-    RbP2PLog(@"discovery restarted");
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-      RbP2P *s2 = w;
-      if (!s2) return;
-      s2.retrying = NO;
-      if (s2.session.connectedPeers.count > 0) return;
-      if (![s2.role isEqualToString:@"A"]) return;
-      MCPeerID *p = s2.lastPeer;
-      if (!p) return;
-      RbP2PLog(@"re-invite %@", p.displayName);
-      [s2.browser invitePeer:p toSession:s2.session withContext:nil timeout:8];
-    });
-  });
-}
-
-- (void)session:(MCSession *)session didReceiveData:(NSData *)data fromPeer:(MCPeerID *)peerID {
-  if (data.length < 1) return;
-  const uint8_t *bp = (const uint8_t *)data.bytes;
+// 收到一帧完整负载后的处理（原 MCSession didReceiveData 的逻辑）
+static void rb_handle_payload(const uint8_t *bp, int len) {
+  if (len < 1) return;
   uint8_t type = bp[0];
   if (type == RB_P2P_TYPE_AUDIO) {
-    // 包格式：[type][seq:u32][flags:u8][curLen:u16][prevLen:u16][cur PCM][prev PCM]
-    if (data.length < 1 + 4 + 1 + 2 + 2) {
-      gStBadPkt++;
-      return;
-    }
+    if (len < 1 + 4 + 1 + 2 + 2) { gStBadPkt++; return; }
     uint32_t seq = 0;
     uint16_t curLen = 0, prevLen = 0;
     memcpy(&seq, bp + 1, 4);
     memcpy(&curLen, bp + 6, 2);
     memcpy(&prevLen, bp + 8, 2);
     int need = 1 + 4 + 1 + 2 + 2 + curLen + prevLen;
-    if (data.length < need || curLen == 0) {
-      gStBadPkt++;
-      return;
-    }
+    if (len < need || curLen == 0) { gStBadPkt++; return; }
     const int16_t *cur = (const int16_t *)(bp + 10);
-    const int16_t *prev = curLen > 0 ? (const int16_t *)(bp + 10 + curLen) : NULL;
+    const int16_t *prev = prevLen > 0 ? (const int16_t *)(bp + 10 + curLen) : NULL;
     int curN = curLen / 2, prevN = prevLen / 2;
 
     if (!gStHasSeq) {
@@ -397,32 +296,27 @@ didNotStartAdvertisingPeer:(NSError *)error {
       rb_ring_push(cur, curN);
       gStRxPkts++;
     } else if (seq == gStLastSeq) {
-      // 乱序重复包，丢
+      // 重复包，丢
     } else if ((int32_t)(seq - gStLastSeq) > 1) {
-      // 中间缺包：本包携带的 prev 正好补上丢的那一包（丢 1 包时完全无损）
       int gap = (int32_t)(seq - gStLastSeq) - 1;
-      if (gap == 1 && prev && prevN == curN) {
-        rb_ring_push(prev, prevN);
-      }
+      if (gap == 1 && prev && prevN == curN) rb_ring_push(prev, prevN);
       gStRxLost += gap;
       rb_ring_push(cur, curN);
       gStRxPkts++;
     } else {
-      // 更早的迟到包，丢
       gStBadPkt++;
       return;
     }
     gStLastSeq = seq;
-    if (self.rxAudio == 0) RbP2PLog(@"rx audio 第一包 seq=%u len=%u+%u", seq, curLen, prevLen);
-    self.rxAudio++;
+    if (gRxAudio == 0) RbP2PLog(@"rx audio 第一包 seq=%u len=%u+%u", seq, curLen, prevLen);
+    gRxAudio++;
   } else if (type == RB_P2P_TYPE_SIGNAL) {
-    self.rxSignal++;
-    NSString *s = [[NSString alloc]
-        initWithData:[data subdataWithRange:NSMakeRange(1, data.length - 1)]
-            encoding:NSUTF8StringEncoding];
+    gRxSignal++;
+    NSString *s = [[NSString alloc] initWithBytes:bp + 1
+                                           length:(NSUInteger)(len - 1)
+                                         encoding:NSUTF8StringEncoding];
     RbP2PLog(@"rx signal %@", s);
     if (s.length > 0) {
-      // 投到主线程，由 RbVoicePlugin 转发给 Dart（不能在 MC 回调线程直接碰 MethodChannel）
       dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] postNotificationName:RbP2PSignalNotification
                                                             object:nil
@@ -432,23 +326,340 @@ didNotStartAdvertisingPeer:(NSError *)error {
   }
 }
 
-- (void)session:(MCSession *)session didReceiveStream:(NSStream *)stream
-       withName:(NSString *)streamName fromPeer:(MCPeerID *)peerID {}
-- (void)session:(MCSession *)session didStartReceivingResourceWithName:(NSString *)n
-       fromPeer:(MCPeerID *)p withProgress:(NSProgress *)prog {}
-- (void)session:(MCSession *)session didFinishReceivingResourceWithName:(NSString *)n
-       fromPeer:(MCPeerID *)p atURL:(NSURL *)u withError:(NSError *)e {}
-- (void)session:(MCSession *)session didReceiveCertificate:(NSArray *)cert
-       fromPeer:(MCPeerID *)p certificateHandler:(void (^)(BOOL))h {
-  if (h) h(YES);
+static void rb_on_connected(const char *why) {
+  if (gConnected) return;
+  gConnected = 1;
+  gRxR = gRxW = 0;
+  gJitterTarget = 2880;
+  gRxPlaying = 0;
+  gTxSeq = 0;
+  gStHasSeq = 0;
+  gStRxPkts = gStRxLost = gStUnderruns = gStBadPkt = gStDropOld = 0;
+  RbP2PLog(@"CONNECTED peers=1 state=connected (%s)", why);
+}
+
+static void rb_rx_drain(void) {
+  uint8_t dgram[2048];
+  for (;;) {
+    struct sockaddr_in from;
+    socklen_t fl = sizeof from;
+    ssize_t n = recvfrom(gSock, dgram, sizeof dgram, 0, (struct sockaddr *)&from, &fl);
+    if (n <= 0) break;
+    if (n < RB_HDR) { gRxUdpBad++; continue; }
+    if (dgram[0] != 'R' || dgram[1] != 'B') { gRxUdpBad++; continue; }
+    uint16_t pktId = 0, plen = 0;
+    memcpy(&pktId, dgram + 2, 2);
+    uint8_t idx = dgram[4], total = dgram[5];
+    memcpy(&plen, dgram + 6, 2);
+    if (total == 0 || idx >= total || plen > RB_CHUNK || RB_HDR + plen > n) { gRxUdpBad++; continue; }
+
+    // 学习对端地址：谁给我发包，回包就发谁（这样单边发现也能双向通）
+    if (!gPeerKnown || from.sin_addr.s_addr != gPeer.sin_addr.s_addr ||
+        from.sin_port != gPeer.sin_port) {
+      char ip[64] = {0};
+      inet_ntop(AF_INET, &from.sin_addr, ip, sizeof ip);
+      rb_set_peer([NSString stringWithUTF8String:ip], ntohs(from.sin_port), "learned");
+    }
+    gLastRx = CFAbsoluteTimeGetCurrent();
+    gRxUdpPkts++;
+    if (plen == 0) continue;  // hello：只用来维持"在线"
+
+    if (total == 1) {
+      rb_handle_payload(dgram + RB_HDR, plen);
+      rb_on_connected("single");
+      continue;
+    }
+    // 分片重组
+    rb_rx_slot *slot = NULL;
+    for (int i = 0; i < RB_RX_SLOTS; i++) {
+      if (gSlots[i].used && gSlots[i].pktId == pktId && gSlots[i].total == total) {
+        slot = &gSlots[i];
+        break;
+      }
+    }
+    if (!slot) {
+      for (int i = 0; i < RB_RX_SLOTS; i++) {
+        if (!gSlots[i].used) { slot = &gSlots[i]; break; }
+      }
+      if (!slot) {  // 满了：踢掉最旧的
+        double oldest = 1e18;
+        for (int i = 0; i < RB_RX_SLOTS; i++) {
+          if (gSlots[i].t < oldest) { oldest = gSlots[i].t; slot = &gSlots[i]; }
+        }
+        if (slot && slot->got > 0) gRxLostFrag++;
+      }
+      if (!slot) continue;
+      slot->used = 1;
+      slot->pktId = pktId;
+      slot->total = total;
+      slot->got = 0;
+      slot->len = 0;
+      slot->map = 0;
+      slot->t = CFAbsoluteTimeGetCurrent();
+    }
+    int off = idx * RB_CHUNK;
+    if (off + plen > RB_MAX_PAYLOAD) { slot->used = 0; gRxUdpBad++; continue; }
+    uint8_t bit = (uint8_t)(1u << (idx & 7));
+    if (!(slot->map & bit)) {
+      slot->map |= bit;
+      slot->got++;
+      memcpy(slot->buf + off, dgram + RB_HDR, plen);
+      if (off + plen > slot->len) slot->len = off + plen;
+    }
+    if (slot->got >= slot->total) {
+      slot->used = 0;
+      rb_on_connected("frag");
+      rb_handle_payload(slot->buf, slot->len);
+    }
+  }
+}
+
+static void rb_open_socket(int port) {
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0) { RbP2PLog(@"!! socket() errno=%d", errno); return; }
+  int one = 1;
+  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  int buf = 512 * 1024;
+  setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof buf);
+  setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof buf);
+  struct sockaddr_in me;
+  memset(&me, 0, sizeof me);
+  me.sin_family = AF_INET;
+  me.sin_addr.s_addr = htonl(INADDR_ANY);
+  me.sin_port = htons((uint16_t)port);
+  if (bind(fd, (struct sockaddr *)&me, sizeof me) != 0) {
+    RbP2PLog(@"!! bind %d 失败 errno=%d（可能另一个实例已占用）", port, errno);
+    close(fd);
+    return;
+  }
+  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+  gSock = fd;
+  gPort = port;
+  if (!gNetQ) gNetQ = dispatch_queue_create("rb.p2p.net", DISPATCH_QUEUE_SERIAL);
+  gRxSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, gNetQ);
+  dispatch_source_set_event_handler(gRxSrc, ^{
+    rb_rx_drain();
+  });
+  dispatch_resume(gRxSrc);
+}
+
+// 手动对端：Documents/rb_peer_ip，内容 "192.168.2.203" 或 "192.168.2.203:47821"
+static BOOL rb_load_manual_peer(int defaultPort) {
+  NSString *p = [rb_p2p_home_dir() stringByAppendingPathComponent:@"Documents/rb_peer_ip"];
+  NSString *raw = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
+  if (!raw) raw = [NSString stringWithContentsOfFile:@"/var/tmp/rb_peer_ip"
+                                            encoding:NSUTF8StringEncoding
+                                               error:nil];
+  if (!raw) return NO;
+  NSString *t = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+  if (t.length == 0) return NO;
+  NSArray *parts = [t componentsSeparatedByString:@":"];
+  NSString *ip = parts.firstObject;
+  int port = defaultPort;
+  if (parts.count > 1) port = [parts[1] intValue];
+  rb_set_peer(ip, port, "manual file");
+  return gPeerKnown != 0;
+}
+
+@interface RbP2P : NSObject <NSNetServiceDelegate, NSNetServiceBrowserDelegate>
+@property (nonatomic, strong) NSString *role;
+@property (nonatomic, strong) NSString *name;
+@property (nonatomic, assign) int port;
+@property (nonatomic, assign) int peerPort;
+@property (nonatomic, strong) NSNetService *pub;
+@property (nonatomic, strong) NSNetServiceBrowser *browser;
+@property (nonatomic, strong) NSMutableArray<NSNetService *> *services;
+@property (nonatomic, assign) BOOL started;
+@end
+
+static RbP2P *gP2P = nil;
+static volatile long gLastPeerState = 0;
+
+@implementation RbP2P
+
++ (instancetype)shared {
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    gP2P = [[RbP2P alloc] init];
+    gP2P.services = [NSMutableArray array];
+  });
+  return gP2P;
+}
+
+- (int)portForRole:(NSString *)role {
+  return [role isEqualToString:@"B"] ? RB_UDP_PORT_B : RB_UDP_PORT_A;
+}
+
+- (void)startWithRole:(NSString *)role {
+  if (self.started) return;
+  self.started = YES;
+  self.role = role.length ? role : @"A";
+  self.port = [self portForRole:self.role];
+  self.peerPort = [self.role isEqualToString:@"B"] ? RB_UDP_PORT_A : RB_UDP_PORT_B;
+  NSString *uuid = [[NSUUID UUID] UUIDString];
+  self.name = [NSString stringWithFormat:@"rbp2p-%@-%@", self.role, [uuid substringToIndex:6]];
+
+  NSString *selfIP = rb_own_ipv4() ?: @"?";
+  rb_open_socket(self.port);
+  RbP2PLog(@"udp start role=%@ name=%@ port=%d self=%@ bonjour=%@",
+           self.role, self.name, self.port, selfIP, RB_BONJOUR_TYPE);
+
+  // 手动对端优先（越狱机可 SSH 直接写文件，不依赖 Bonjour 权限）
+  rb_load_manual_peer(self.peerPort);
+
+  // 发布服务：TXT 带上自己的 IPv4/端口，对端拿到就能直连，不用再做 SRV/A 解析
+  NSNetService *pub = [[NSNetService alloc] initWithDomain:@"local."
+                                                      type:RB_BONJOUR_TYPE
+                                                      name:self.name
+                                                      port:self.port];
+  self.pub = pub;
+  pub.delegate = self;
+  NSDictionary *txt = @{@"role" : self.role,
+                        @"ip" : selfIP,
+                        @"port" : [NSString stringWithFormat:@"%d", self.port]};
+  [pub setTXTRecordData:[NSNetService dataFromTXTRecordDictionary:txt]];
+  [pub publish];
+
+  NSNetServiceBrowser *br = [[NSNetServiceBrowser alloc] init];
+  self.browser = br;
+  br.delegate = self;
+  [br searchForServicesOfType:RB_BONJOUR_TYPE inDomain:@"local."];
+
+  RbP2P *__weak wself = self;
+  if (!gTick) {
+    gTick = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gNetQ);
+    dispatch_source_set_timer(gTick, dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC),
+                              400 * NSEC_PER_MSEC, 100 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(gTick, ^{
+      RbP2P *s = wself;
+      if (!s) return;
+      double now = CFAbsoluteTimeGetCurrent();
+      // 掉线判定
+      if (gConnected && now - gLastRx > RB_PEER_TIMEOUT) {
+        gConnected = 0;
+        RbP2PLog(@"state peer -> disconnected (last rx %.1fs ago)", now - gLastRx);
+      }
+      // 未连上时每 400ms 敲一次 hello；连上后每 ~2s 也留一个心跳，便于单向静音时维持在线
+      if (!gConnected || (now - gLastRx > 2.0)) rb_send_hello();
+    });
+    dispatch_resume(gTick);
+  }
+
+  if (!gStatTimer) {
+    gStatTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                        dispatch_get_main_queue());
+    dispatch_source_set_timer(gStatTimer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
+                              5 * NSEC_PER_SEC, NSEC_PER_SEC);
+    dispatch_source_set_event_handler(gStatTimer, ^{
+      int64_t avail = gRxW - gRxR;
+      RbP2PLog(@"stat rx=%d lost=%d tx=%d under=%d bad=%d old=%d depth=%dms target=%dms "
+                "peers=%d state=%ld udp=%u ufrag=%u ubad=%u peer=%d",
+               gStRxPkts, gStRxLost, gStTxPkts, gStUnderruns, gStBadPkt, gStDropOld,
+               (int)(avail * 1000 / RB_AUDIO_RATE), (int)(gJitterTarget * 1000 / RB_AUDIO_RATE),
+               gConnected, gLastPeerState, gRxUdpPkts, gRxLostFrag, gRxUdpBad, gPeerKnown);
+      gStRxPkts = gStRxLost = gStTxPkts = gStUnderruns = gStBadPkt = gStDropOld = 0;
+      gRxUdpPkts = gRxLostFrag = gRxUdpBad = 0;
+    });
+    dispatch_resume(gStatTimer);
+  }
+}
+
+- (void)tryResolve:(NSNetService *)svc {
+  if (svc.port > 0) {
+    // 已解析：优先用 TXT 里的 ip/port（避开 IPv6 link-local / AWDL 地址带来的不确定性）
+    NSData *d = svc.TXTRecordData;
+    NSDictionary *txt = d ? [NSNetService dictionaryFromTXTRecordData:d] : nil;
+    NSString *ip = txt[@"ip"] ? [[NSString alloc] initWithData:txt[@"ip"] encoding:NSUTF8StringEncoding] : nil;
+    NSString *ps = txt[@"port"] ? [[NSString alloc] initWithData:txt[@"port"] encoding:NSUTF8StringEncoding] : nil;
+    NSString *role = txt[@"role"] ? [[NSString alloc] initWithData:txt[@"role"] encoding:NSUTF8StringEncoding] : nil;
+    int port = ps.length ? [ps intValue] : (int)svc.port;
+    RbP2PLog(@"found %@ role=%@ txtip=%@ port=%d", svc.name, role ?: @"?", ip ?: @"-", port);
+    if (ip.length > 0) rb_set_peer(ip, port, "bonjour txt");
+    return;
+  }
+  [svc resolveWithTimeout:5.0];
+}
+
+- (void)netServiceDidResolveAddress:(NSNetService *)sender {
+  int port = (int)sender.port;
+  NSData *d = sender.TXTRecordData;
+  NSDictionary *txt = d ? [NSNetService dictionaryFromTXTRecordData:d] : nil;
+  NSString *ip = txt[@"ip"] ? [[NSString alloc] initWithData:txt[@"ip"] encoding:NSUTF8StringEncoding] : nil;
+  if (ip.length > 0) {
+    rb_set_peer(ip, port, "resolved txt");
+    return;
+  }
+  for (NSData *addr in sender.addresses) {
+    const struct sockaddr *sa = (const struct sockaddr *)addr.bytes;
+    if (!sa || sa->sa_family != AF_INET) continue;
+    char buf[64] = {0};
+    const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+    if (!inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof buf)) continue;
+    if (strncmp(buf, "127.", 4) == 0) continue;
+    if (strncmp(buf, "169.254.", 8) == 0) continue;
+    rb_set_peer([NSString stringWithUTF8String:buf], port, "resolved sockaddr");
+    return;
+  }
+  RbP2PLog(@"resolved %@ 但没拿到 IPv4（只有 v6/link-local）", sender.name);
+}
+
+- (void)netService:(NSNetService *)sender didNotResolve:(NSDictionary<NSString *, NSNumber *> *)err {
+  RbP2PLog(@"!! resolve 失败 %@ err=%@", sender.name, err);
+}
+
+- (void)netServiceWillPublish:(NSNetService *)sender {}
+- (void)netServiceDidPublish:(NSNetService *)sender {
+  RbP2PLog(@"bonjour 已发布 %@:%d", sender.name, (int)sender.port);
+}
+- (void)netService:(NSNetService *)sender didNotPublish:(NSDictionary<NSString *, NSNumber *> *)err {
+  RbP2PLog(@"!! bonjour 发布失败 %@ err=%@", sender.name, err);
+}
+
+- (void)netServiceBrowser:(NSNetServiceBrowser *)browser
+           didFindService:(NSNetService *)service
+               moreComing:(BOOL)moreComing {
+  NSString *role = nil;
+  NSData *d = service.TXTRecordData;
+  if (d) {
+    NSDictionary *txt = [NSNetService dictionaryFromTXTRecordData:d];
+    NSData *rv = txt[@"role"];
+    if (rv) role = [[NSString alloc] initWithData:rv encoding:NSUTF8StringEncoding];
+  }
+  RbP2PLog(@"found %@ role=%@", service.name, role ?: @"?");
+  if (role.length > 0 && [role isEqualToString:self.role]) {
+    RbP2PLog(@"skip same-role %@", service.name);
+    return;
+  }
+  service.delegate = self;
+  [self.services addObject:service];
+  [self tryResolve:service];
+  // 兜底：发现后即便 resolve 没回，也按角色默认端口直连（TXT 通常随发现一起到）
+  if (!gPeerKnown) {
+    NSString *ip = nil;
+    if (d) {
+      NSDictionary *txt = [NSNetService dictionaryFromTXTRecordData:d];
+      NSData *iv = txt[@"ip"];
+      if (iv) ip = [[NSString alloc] initWithData:iv encoding:NSUTF8StringEncoding];
+    }
+    if (ip.length > 0) rb_set_peer(ip, self.peerPort, "found txt");
+  }
+}
+
+- (void)netServiceBrowser:(NSNetServiceBrowser *)browser
+         didRemoveService:(NSNetService *)service
+               moreComing:(BOOL)moreComing {
+  RbP2PLog(@"lost %@", service.name);
+  [self.services removeObject:service];
+}
+
+- (void)netServiceBrowser:(NSNetServiceBrowser *)browser
+       didNotSearch:(NSDictionary<NSString *, NSNumber *> *)errorDict {
+  RbP2PLog(@"!! bonjour 搜索失败 err=%@", errorDict);
 }
 
 @end
 
-BOOL RbP2PConnected(void) {
-  RbP2P *p = [RbP2P shared];
-  return p.session != nil && p.session.connectedPeers.count > 0;
-}
+BOOL RbP2PConnected(void) { return gConnected != 0 && gPeerKnown != 0; }
 
 NSString *RbP2PRoleInFile(void) {
   NSString *inDoc = [rb_p2p_home_dir() stringByAppendingPathComponent:@"Documents/rb_p2p"];
@@ -466,72 +677,54 @@ void RbP2PStart(NSString *role) {
 }
 
 void RbP2PSendRaw(uint8_t type, const void *bytes, int len) {
-  RbP2P *p = [RbP2P shared];
-  MCSession *s = p.session;
-  if (!s || s.connectedPeers.count == 0) return;
-  NSMutableData *d = [NSMutableData dataWithCapacity:len + 1];
-  [d appendBytes:&type length:1];
-  if (bytes && len > 0) [d appendBytes:bytes length:(NSUInteger)len];
-  NSArray *peers = [s.connectedPeers copy];
-  if (type == RB_P2P_TYPE_AUDIO) p.txAudio++; else p.txSignal++;
-  dispatch_async(gSendQ, ^{
-    [s sendData:d toPeers:peers withMode:MCSessionSendDataUnreliable error:nil];
-    if (type == RB_P2P_TYPE_SIGNAL) {
-      RbP2PLog(@"tx signal len=%lu", (unsigned long)d.length);
-    }
-  });
+  if (!gConnected) return;
+  uint8_t buf[RB_MAX_PAYLOAD];
+  if (len + 1 > RB_MAX_PAYLOAD) { RbP2PLog(@"!! signal 过长 %d", len); return; }
+  buf[0] = type;
+  if (bytes && len > 0) memcpy(buf + 1, bytes, (size_t)len);
+  rb_send_payload(buf, len + 1);
+  if (type == RB_P2P_TYPE_SIGNAL) RbP2PLog(@"tx signal len=%d", len + 1);
 }
 
-// ==================== v5.0.24：M2 音频通道 / M3 信令桥 ====================
-
 BOOL RbP2PAudioEnabled(void) { return RbP2PFlag(); }
-/// 采集侧：累积到 20ms 就发一个包，并附带上一包做冗余。
-/// VAD 不做——电话场景对方必须听到连续底噪/环境音，"静音就不发包"会被听成断线。
+
 void RbP2PSendPCM(const int16_t *pcm, int frames) {
   if (!pcm || frames <= 0) return;
-  if (!RbP2PConnected()) return;  // 没连上就攒着毫无意义，直接丢，避免延迟越积越大
+  if (!RbP2PConnected()) return;
   int off = 0;
   while (off < frames) {
     int space = RB_TX_ACCUM_MAX - gTxN;
-    if (space <= 0) gTxN = 0;  // 病了就重置，不能让它卡死
+    if (space <= 0) gTxN = 0;
     int take = frames - off;
     if (take > space) take = space;
     memcpy(gTxAccum + gTxN, pcm + off, (size_t)take * sizeof(int16_t));
     gTxN += take;
     off += take;
     while (gTxN >= RB_AUDIO_CHUNK) {
-      // 组包：[type][seq][flags][curLen][prevLen][cur][prev]
       uint32_t seq = gTxSeq++;
       uint16_t curLen = RB_AUDIO_CHUNK * 2;
       uint16_t prevLen = (uint16_t)(gTxPrevN * 2);
       uint8_t flags = 0;
-      NSMutableData *d = [NSMutableData dataWithCapacity:10 + curLen + prevLen];
-      uint8_t type = RB_P2P_TYPE_AUDIO;
-      [d appendBytes:&type length:1];
-      [d appendBytes:&seq length:4];
-      [d appendBytes:&flags length:1];
-      [d appendBytes:&curLen length:2];
-      [d appendBytes:&prevLen length:2];
-      [d appendBytes:gTxAccum length:curLen];
-      if (prevLen > 0) [d appendBytes:gTxPrev length:prevLen];
+      uint8_t buf[10 + RB_AUDIO_CHUNK * 2 + RB_AUDIO_CHUNK * 2];
+      int n = 0;
+      buf[n++] = RB_P2P_TYPE_AUDIO;
+      memcpy(buf + n, &seq, 4); n += 4;
+      buf[n++] = flags;
+      memcpy(buf + n, &curLen, 2); n += 2;
+      memcpy(buf + n, &prevLen, 2); n += 2;
+      memcpy(buf + n, gTxAccum, curLen); n += curLen;
+      if (prevLen > 0) { memcpy(buf + n, gTxPrev, prevLen); n += prevLen; }
 
-      // 记住这一包，作为下一包的冗余
       memcpy(gTxPrev, gTxAccum, (size_t)curLen);
       gTxPrevN = RB_AUDIO_CHUNK;
 
       gTxN -= RB_AUDIO_CHUNK;
       if (gTxN > 0) memmove(gTxAccum, gTxAccum + RB_AUDIO_CHUNK, (size_t)gTxN * sizeof(int16_t));
 
-      RbP2P *p = [RbP2P shared];
-      MCSession *s = p.session;
-      if (s && s.connectedPeers.count > 0) {
-        NSArray *peers = [s.connectedPeers copy];
-        p.txAudio++;
+      if (gConnected) {
+        gTxAudio++;
         gStTxPkts++;
-        // 音频包走 Unreliable：宁可丢一包（有冗余+PLC兜底），也不要 TCP 式重传把延迟顶起来
-        dispatch_async(gSendQ, ^{
-          [s sendData:d toPeers:peers withMode:MCSessionSendDataUnreliable error:nil];
-        });
+        rb_send_payload(buf, n);
       }
     }
   }
@@ -540,20 +733,18 @@ void RbP2PSendPCM(const int16_t *pcm, int frames) {
 int RbP2PPullPCM(int16_t *out, int frames) {
   if (!out || frames <= 0) return 0;
   int64_t avail = gRxW - gRxR;
-  // 积压超过 500ms 说明链路卡过一大截，继续播只会越拖越晚，直接掐掉只留 120ms
   if (avail > RB_AUDIO_RATE / 2) {
     gRxR = gRxW - 5760;
     avail = 5760;
     gStDropOld++;
   }
   if (!gRxPlaying) {
-    if (avail < gJitterTarget) return 0;  // 攒够目标深度再开播
+    if (avail < gJitterTarget) return 0;
     gRxPlaying = 1;
     if (rb_rt_log_due(1.0))
       RbP2PLog(@"jitter 起播 depth=%lld 目标=%d", (long long)avail, gJitterTarget);
   }
   if (avail < frames) {
-    // 断流：这一帧交给调用方补静音/PLC；并把目标深度上调一档，下次多攒一点
     gRxPlaying = 0;
     gStUnderruns++;
     if (gJitterTarget < 5760) gJitterTarget += 960;
