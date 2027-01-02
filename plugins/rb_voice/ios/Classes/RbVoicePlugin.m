@@ -1562,6 +1562,19 @@ static int rb_perm_int(void) {
     rb_flog(@"VPIO 健康 采集回调=%ld 帧 渲染回调=%ld 帧 渲染静音=%ld 增益=%.2f 采样率=%.0f",
             _vpioCapCallbacks, _vpioRenCallbacks, _vpioRenZero, _vpioSnapGain,
             _vpio ? _vpio.sampleRate : 0.0);
+    // v5.0.26：长跑体检。用户要"长时间正常运转"，就得能在日志里看出进程有没有
+    // 越跑越胖（内存）、音频线程有没有慢慢掉速（回调累计值）——一行就够判断。
+    struct mach_task_basic_info mi;
+    mach_msg_type_number_t mic = MACH_TASK_BASIC_INFO_COUNT;
+    double rssMb = 0.0;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&mi, &mic) == KERN_SUCCESS) {
+      rssMb = (double)mi.resident_size / 1024.0 / 1024.0;
+    }
+    static double sBootAt = 0;
+    if (sBootAt <= 0) sBootAt = [NSDate timeIntervalSinceReferenceDate];
+    double aliveMin = ([NSDate timeIntervalSinceReferenceDate] - sBootAt) / 60.0;
+    rb_flog(@"[长跑] 存活=%.1f分钟 内存=%.1fMB 采集回调=%ld 渲染回调=%ld",
+            aliveMin, rssMb, _vpioCapCallbacks, _vpioRenCallbacks);
     // v5.0.15 诊断行：断流形态 / 接缝跳变 / 回调抖动 / 帧长异常 / 峰值
     rb_flog(@"[VpioDiag] 档=%d 渲染帧=%ld 断流=%ld段 最长断流=%.0fms 全零帧=%ld 断流率=%.1f%%",
             _vpioDiagProfile, _vpioDiagFrames, _vpioDiagZeroRuns,

@@ -10,7 +10,7 @@ import 'p2p_service.dart';
 import 'zego_service.dart';
 import 'package:rb_voice/rb_voice.dart';
 
-const String kBuildTag = 'v5025+26-p2p-hl';
+const String kBuildTag = 'v5026+27-hlfix';
 
 
 /// 无界面入口（AB_HEADLESS=1 时由原生侧 runWithEntrypoint 调用）
@@ -33,7 +33,10 @@ Future<void> abHeadless() async {
       await zego.init();
       await zego.loginRoom(user);
       await zego.startPublish();
-      RbVoice.instance.logf('headless: Zego 已进房($user)并开始推流 第${i}次尝试成功');
+      // P2P 模式下 init/loginRoom 都是空转（只起 VPIO），这里别再谎报"Zego 已进房"，
+      // 免得事后看日志以为联网了
+      final String tag = zego.p2pMode ? 'P2P 模式：VPIO 链路已就绪（未连 Zego）' : 'Zego 已进房($user)并开始推流';
+      RbVoice.instance.logf('headless: $tag 第${i}次尝试成功');
       return;
     } catch (e) {
       RbVoice.instance.logf('headless: Zego 第${i}次启动失败 $e');

@@ -63,7 +63,21 @@ static inline void rb_ring_push(const int16_t *src, int n) {
 
 /// App 是沙盒进程，读写 /var/tmp 会被沙盒拦；日志与开关优先落在 App 自己容器的
 /// Documents 里（headless 直接跑二进制时 home=/var/mobile，仍回退 /var/tmp）
-static NSString *rb_p2p_home_dir(void) { return NSHomeDirectory() ?: @"/var/mobile"; }
+static NSString *rb_p2p_home_dir(void) {
+  // Root 守护形态下 NSHomeDirectory() 是 /var/root（不可写），兄弟日志 rb_flog 用的是
+  // NSSearchPathForDirectoriesInDomains —— 它无论谁拉起都解析到 App 自己容器的 Documents。
+  // 这里跟着用同一个 API，保证可见 App 与无界面守护写的是同一份 rb_p2p / rbp2p.log。
+  static NSString *cached = nil;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    NSArray<NSString *> *dirs =
+        NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString *docs = dirs.firstObject;
+    if (docs.length > 0) cached = [docs stringByDeletingLastPathComponent];
+  });
+  if (cached.length > 0) return cached;
+  return NSHomeDirectory() ?: @"/var/mobile";
+}
 
 static NSString *rb_p2p_log_path(void) {
   static NSString *cached = nil;
@@ -142,6 +156,7 @@ BOOL RbP2PFlag(void) {
 
 static RbP2P *gP2P = nil;
 static dispatch_queue_t gSendQ = nil;
+static dispatch_source_t gStatTimer = nil;  // 5 秒统计心跳，必须存住（ARC 会回收局部变量）
 
 @implementation RbP2P
 
@@ -178,12 +193,14 @@ static dispatch_queue_t gSendQ = nil;
   [self.browser startBrowsingForPeers];
   RbP2PLog(@"start role=%@ name=%@ service=%@", self.role, name, RB_P2P_SERVICE);
   // 音频统计只在心跳里读数，不放进音频实时线程
-  dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
-                                              dispatch_get_main_queue());
-  dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
+  // 注意：dispatch_source_t 在 ARC 下是对象，必须存在静态变量里；局部变量会在方法返回时
+  // 被释放，定时器直接消失（曾经就是这样导致 rbp2p.log 里一条 stat 都没有）。
+  gStatTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                      dispatch_get_main_queue());
+  dispatch_source_set_timer(gStatTimer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
                             5 * NSEC_PER_SEC, NSEC_PER_SEC);
   RbP2P *__weak wself = self;
-  dispatch_source_set_event_handler(t, ^{
+  dispatch_source_set_event_handler(gStatTimer, ^{
     RbP2P *s2 = wself;
     if (!s2) return;
     int64_t avail = gRxW - gRxR;
@@ -193,7 +210,7 @@ static dispatch_queue_t gSendQ = nil;
              (unsigned long)s2.session.connectedPeers.count);
     gStRxPkts = gStRxLost = gStTxPkts = gStUnderruns = gStBadPkt = gStDropOld = 0;
   });
-  dispatch_resume(t);
+  dispatch_resume(gStatTimer);
 }
 
 - (void)advertiser:(MCNearbyServiceAdvertiser *)advertiser
