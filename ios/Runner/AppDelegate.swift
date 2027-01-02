@@ -19,8 +19,10 @@ struct RunnerMain {
     if ProcessInfo.processInfo.environment["AB_HEADLESS"] != nil {
       NSLog("ab headless runner start")
       let engine = FlutterEngine(name: "ab_headless", project: nil)
+      // 顺序不能反：插件注册里会 setMethodCallHandler，Flutter 断言"引擎必须先 run"，
+      // 先注册再 run 会直接抛 NSInternalInconsistencyException 把进程带走（真机已复现）。
+      _ = engine.run(withEntrypoint: "abHeadless")
       GeneratedPluginRegistrant.register(with: engine)
-      engine.run(withEntrypoint: "abHeadless")
       ABKeeper.shared.start()
       if let role = abP2PRole() { RbP2PStart(role) }
       RunLoop.main.run()

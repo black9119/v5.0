@@ -10,7 +10,7 @@ import 'p2p_service.dart';
 import 'zego_service.dart';
 import 'package:rb_voice/rb_voice.dart';
 
-const String kBuildTag = 'v5024+25-p2p';
+const String kBuildTag = 'v5025+26-p2p-hl';
 
 
 /// 无界面入口（AB_HEADLESS=1 时由原生侧 runWithEntrypoint 调用）

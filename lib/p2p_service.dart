@@ -29,11 +29,22 @@ class P2PService {
       _hooked = true;
       RbVoice.instance.onP2PSignal = (String json) => _onSignal(json);
     }
-    await refresh();
+    // 无界面形态下引擎先 run、插件后注册，Dart 可能比 MethodChannel 早一步到这里。
+    // 探不到就重试：绝不能因为"没读到角色文件"就去建 Zego 引擎（那会留下联网痕迹）。
+    for (int i = 0; i < 10; i++) {
+      await refresh();
+      if (_probed) return;
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+    }
+    RbVoice.instance.logf('P2P 状态探测失败（10 次）：按未启用处理');
   }
+
+  /// 原生是否真的答过一次（用来区分"没有角色文件"和"通道还没挂上"）
+  bool _probed = false;
 
   Future<void> refresh() async {
     final Map<String, dynamic> st = await RbVoice.instance.p2pStatus();
+    if (st.isNotEmpty) _probed = true;
     enabled = st['enabled'] == true;
     connected = st['connected'] == true;
     role = (st['role'] ?? '').toString();
