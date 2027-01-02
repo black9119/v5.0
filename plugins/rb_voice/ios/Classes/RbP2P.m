@@ -208,7 +208,7 @@ static dispatch_source_t gStatTimer = nil;  // 5 秒统计心跳，必须存住�
                                                   serviceType:RB_P2P_SERVICE];
   self.browser.delegate = self;
   [self.browser startBrowsingForPeers];
-  RbP2PLog(@"start role=%@ name=%@ service=%@", self.role, name, RB_P2P_SERVICE);
+  RbP2PLog(@"start role=%@ name=%@ service=%@ enc=none", self.role, name, RB_P2P_SERVICE);
   // 音频统计只在心跳里读数，不放进音频实时线程
   // 注意：dispatch_source_t 在 ARC 下是对象，必须存在静态变量里；局部变量会在方法返回时
   // 被释放，定时器直接消失（曾经就是这样导致 rbp2p.log 里一条 stat 都没有）。
@@ -221,10 +221,10 @@ static dispatch_source_t gStatTimer = nil;  // 5 秒统计心跳，必须存住�
     RbP2P *s2 = wself;
     if (!s2) return;
     int64_t avail = gRxW - gRxR;
-    RbP2PLog(@"stat rx=%d lost=%d tx=%d under=%d bad=%d old=%d depth=%dms target=%dms peers=%lu",
+    RbP2PLog(@"stat rx=%d lost=%d tx=%d under=%d bad=%d old=%d depth=%dms target=%dms peers=%lu state=%ld",
              gStRxPkts, gStRxLost, gStTxPkts, gStUnderruns, gStBadPkt, gStDropOld,
              (int)(avail * 1000 / RB_AUDIO_RATE), (int)(gJitterTarget * 1000 / RB_AUDIO_RATE),
-             (unsigned long)s2.session.connectedPeers.count);
+             (unsigned long)s2.session.connectedPeers.count, (long)s2.session.state);
     gStRxPkts = gStRxLost = gStTxPkts = gStUnderruns = gStBadPkt = gStDropOld = 0;
   });
   dispatch_resume(gStatTimer);
@@ -237,6 +237,9 @@ didReceiveInvitationFromPeer:(MCPeerID *)peerID
   // 2027-01-02：以前是 connectedPeers.count == 0 才接受。实测 XR 侧邀请后
   // 直接 disconnected、从未进 connecting，怀疑 6P 会话里挂着陈旧对端所以一直拒绝。
   // 演示只有两台机，一律接受；重复邀请由 MCSession 自己幂等处理。
+  RbP2PLog(@"invite-recv from %@ state=%ld peers=%lu role=%@",
+           peerID.displayName, (long)self.session.state,
+           (unsigned long)self.session.connectedPeers.count, self.role);
   NSUInteger have = self.session.connectedPeers.count;
   if (have > 0) {
     RbP2PLog(@"invite from %@：会话里已有 %lu 个对端（可能已陈旧），仍接受",
@@ -262,8 +265,40 @@ didReceiveInvitationFromPeer:(MCPeerID *)peerID
   // A 端主动邀请；B 端等着被邀，避免两边同时邀请撞车
   if ([self.role isEqualToString:@"A"]) {
     RbP2PLog(@"invite %@", peerID.displayName);
-    [browser invitePeer:peerID toSession:self.session withContext:nil timeout:20];
+    [browser invitePeer:peerID toSession:self.session withContext:nil timeout:8];
+    RbP2P *__weak w = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+      RbP2P *s2 = w;
+      if (!s2) return;
+      if (s2.session.connectedPeers.count > 0) return;
+      if (s2.session.state == MCSessionStateConnected) return;
+      RbP2PLog(@"invite-retry %@ (state=%ld)", peerID.displayName, (long)s2.session.state);
+      [s2.browser invitePeer:peerID toSession:s2.session withContext:nil timeout:8];
+    });
+  } else {
+    // B 端多一条腿：以前 B 只等被邀，A 的邀请一旦丢包就永远连不上。
+    // 3 秒后还没连上，B 也主动邀一次 A。
+    RbP2P *__weak w = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+      RbP2P *s2 = w;
+      if (!s2) return;
+      if (s2.session.connectedPeers.count > 0) return;
+      if (s2.session.state == MCSessionStateConnected) return;
+      RbP2PLog(@"b-invite %@ (state=%ld)", peerID.displayName, (long)s2.session.state);
+      [s2.browser invitePeer:peerID toSession:s2.session withContext:nil timeout:8];
+    });
   }
+}
+
+- (void)advertiser:(MCNearbyServiceAdvertiser *)advertiser
+didNotStartAdvertisingPeer:(NSError *)error {
+  RbP2PLog(@"!! advertiser start failed: %@", error.localizedDescription);
+}
+
+- (void)browser:(MCNearbyServiceBrowser *)browser didNotStartBrowsingForPeers:(NSError *)error {
+  RbP2PLog(@"!! browser start failed: %@", error.localizedDescription);
 }
 
 - (void)browser:(MCNearbyServiceBrowser *)browser lostPeer:(MCPeerID *)peerID {
@@ -278,7 +313,7 @@ didReceiveInvitationFromPeer:(MCPeerID *)peerID
   RbP2PLog(@"state %@ -> %@", peerID.displayName, s);
   if (state == MCSessionStateConnected) {
     self.retrying = NO;
-    RbP2PLog(@"CONNECTED peers=%lu", (unsigned long)session.connectedPeers.count);
+    RbP2PLog(@"CONNECTED peers=%lu state=%ld", (unsigned long)session.connectedPeers.count);
     // 新链路清场：抖动缓冲回到 60ms，环形缓冲清空，序号从零对
     gRxR = gRxW = 0;
     gJitterTarget = 2880;
@@ -319,7 +354,7 @@ didReceiveInvitationFromPeer:(MCPeerID *)peerID
       MCPeerID *p = s2.lastPeer;
       if (!p) return;
       RbP2PLog(@"re-invite %@", p.displayName);
-      [s2.browser invitePeer:p toSession:s2.session withContext:nil timeout:20];
+      [s2.browser invitePeer:p toSession:s2.session withContext:nil timeout:8];
     });
   });
 }
