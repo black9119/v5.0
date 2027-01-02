@@ -247,13 +247,6 @@ didReceiveInvitationFromPeer:(MCPeerID *)peerID
   invitationHandler(YES, self.session);
 }
 
-- (void)session:(MCSession *)session didReceiveCertificate:(NSArray *)certificate
-        fromPeer:(MCPeerID *)peerID certificateHandler:(void (^)(BOOL))certificateHandler {
-  RbP2PLog(@"cert req from %@ certs=%lu -> accept", peerID.displayName,
-           (unsigned long)certificate.count);
-  if (certificateHandler) certificateHandler(YES);
-}
-
 - (void)browser:(MCNearbyServiceBrowser *)browser foundPeer:(MCPeerID *)peerID
   withDiscoveryInfo:(NSDictionary<NSString *, NSString *> *)info {
   NSString *peerRole = info[@"role"];
