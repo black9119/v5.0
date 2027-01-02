@@ -102,3 +102,39 @@
 4. `abHeadless` 房间名写死 `A_User` + 失败即放弃 —— B 端无界面会进错房；麦克风授权/会话未就绪时 init 抛异常后永不重试。改为按 `Globals.currentRole` 取 `A_User`/`B_User`，最多 10 次、每次隔 3s 重试。
 
 产物：CI run 52909168226 success，包 `Runner-5.0.23+24-ab-bugfix-1.ipa`（138MB，云 `xr-handoff/ipa/`，短链 https://aka.doubaocdn.com/s/FlaJN4aRVj ）。Info.plist 校验通过（显示名「电话」、UIBackgroundModes voip+audio、NSBonjourServices `_rbvoice-p2p._tcp`）。尚未装到 XR：Windows 客户端当前离线。
+
+## 2027-01-02 5.0.24+25 音频+信令搬到 AWDL（M2 / M3）
+
+### 为什么必须换
+Zego 的音频与信令都要房间、要服务器。演示的硬口径是「下拉菜单/设置里看不到网络还在连」，
+只要 `loginRoom` 一跑就会建长连接。所以整条链路换成两台机之间的 AWDL（MultipeerConnectivity）。
+
+### M2 音频（原生，Dart 不参与）
+- 采集：VPIO（系统 AEC/NS/AGC 已做）float → int16 → `RbP2PSendPCM`。
+- 合包：20ms（960 采样）一包，每包携带**上一包**做冗余 → 丢 1 包可无损补回；
+  单声道 48k/16bit，≈1.5Mbps，AWDL 几十 Mbps 无压力，**不压缩、不降采样**（客观音质零损失）。
+- 发送模式 `MCSessionSendDataUnreliable`：宁可丢一包也不让重传把延迟顶起来。
+- 接收：无锁 SPSC 环形缓冲（65536 帧≈1.36s，2 的幂、掩码取模）。
+- 抖动缓冲：目标深度 60ms 起播，每断流一次 +20ms，120ms 封顶；积压 >500ms 直接掐到 120ms 重同步。
+- 丢包隐藏：取不到帧就给全零，走既有的 5ms 余弦淡出 / 重复上一帧衰减（PLC），听感是"音量掉了"不是"啪"。
+- 统计：每 5s 一行 `stat rx/lost/tx/under/bad/old/depth/target/peers` 进 `rbp2p.log`。
+
+### M3 信令
+- 原生收 `type=2` → `NSNotification(RbP2PSignalNotification)` → MethodChannel `p2pSignal` → Dart。
+- Dart `P2PService.send()` → 原生 `RbP2PSendSignal`；`ZegoService.handleIncomingSignalJson`
+  复用原来的 `onSignalReceived` / `onCommandReceived` 分发，**界面层一行没改**。
+
+### P2P 模式（`ZegoService.p2pMode`）
+角色文件存在即生效：`init()` 直接返回（不 createEngine）、`loginRoom` 不登录、
+`startPublish` 只起 VPIO、`_play/_stopPlay` 空转、`send` 走 P2P、静音改成清零采集帧
+（新增原生 `vpioSetMute`）、免提跳过 `setAudioRouteToSpeaker` 只改 AVAudioSession 路由 + 渲染增益。
+
+### 开关（B 端未越狱也能用）
+设置页新增「点对点通道」三选一：关闭 / A 端主动 / B 端待连。写的是 App 自己容器的
+`Documents/rb_p2p`（原生 `p2pSetRole`），写完立刻 `RbP2PStart`，不用重启 App。
+
+### 验收标准
+1. 两端都设好角色后 `rbp2p.log` 出现 `found → invite → CONNECTED peers=1`；
+2. A 端拨号 → B 端界面振铃 → 接听 → 双向能听到人声（不是哒哒声）；
+3. `stat` 行里 `lost` 接近 0、`under` 少、`depth` 稳在 60~120ms；
+4. 下拉控制中心/设置里看不到 Wi-Fi/蜂窝处于"已连接"，通话照样能通。
