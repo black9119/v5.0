@@ -74,6 +74,7 @@
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_rbvoice-p2p._tcp</string>
+		<string>_rbvoice-p2p._udp</string>
 	</array>
 	<key>ABBuild</key>
 	<string>ab-bugfix-1</string>
