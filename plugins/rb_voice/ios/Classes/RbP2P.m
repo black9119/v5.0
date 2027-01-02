@@ -132,11 +132,25 @@ void RbP2PLog(NSString *fmt, ...) {
   rb_p2p_append(msg);
 }
 
+/// 音频回调每 10ms 都会问一次"是不是 P2P 模式"，所以这里绝对不能分配对象：
+/// 实时线程没有 autorelease pool，每次 stringByAppendingPathComponent 造出来的
+/// autoreleased NSString 都会永久泄漏（实测涨 6MB/分钟，两小时就能把守护撑爆）。
+/// 改成路径只拼一次、结果缓存起来，只有"还没启用"时才最多每 2 秒回查一次。
 BOOL RbP2PFlag(void) {
+  static NSString *inDoc = nil;
+  static BOOL enabled = NO;
+  static double lastCheck = 0.0;
+  if (enabled) return YES;
+  if (!inDoc) {
+    inDoc = [rb_p2p_home_dir() stringByAppendingPathComponent:@"Documents/rb_p2p"];
+  }
+  double now = CFAbsoluteTimeGetCurrent();
+  if (lastCheck > 0.0 && now - lastCheck < 2.0) return NO;
+  lastCheck = now;
   struct stat st;
-  NSString *inDoc = [rb_p2p_home_dir() stringByAppendingPathComponent:@"Documents/rb_p2p"];
-  if (stat(inDoc.fileSystemRepresentation, &st) == 0) return YES;
-  return stat("/var/tmp/rb_p2p", &st) == 0;
+  if (stat(inDoc.fileSystemRepresentation, &st) == 0) { enabled = YES; return YES; }
+  if (stat("/var/tmp/rb_p2p", &st) == 0) { enabled = YES; return YES; }
+  return NO;
 }
 
 @interface RbP2P : NSObject <MCSessionDelegate, MCNearbyServiceAdvertiserDelegate, MCNearbyServiceBrowserDelegate>
@@ -424,7 +438,6 @@ void RbP2PSendRaw(uint8_t type, const void *bytes, int len) {
 // ==================== v5.0.24：M2 音频通道 / M3 信令桥 ====================
 
 BOOL RbP2PAudioEnabled(void) { return RbP2PFlag(); }
-
 /// 采集侧：累积到 20ms 就发一个包，并附带上一包做冗余。
 /// VAD 不做——电话场景对方必须听到连续底噪/环境音，"静音就不发包"会被听成断线。
 void RbP2PSendPCM(const int16_t *pcm, int frames) {

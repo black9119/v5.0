@@ -1259,6 +1259,9 @@ static int rb_perm_int(void) {
 /// 跑在 VPIO 实时线程，只做拷贝和一次 objc_msgSend，不阻塞、不等待。
 - (void)vpioHandleCapture:(const float *)pcm frames:(UInt32)frames {
   if (!_vpioOn || frames == 0) return;
+  // 实时线程上跑的代码一律套 autorelease pool：CoreAudio 的 IO 线程没有池，
+  // 池外任何 autoreleased 对象都会一直挂在那个线程上，跑久了就是内存单向上涨。
+  @autoreleasepool {
   // v5.0.15 诊断：采集回调帧长异常 / 回调间隔抖动
   if (frames != 480) _vpioDiagCapOddFrame++;
   double cnow = CFAbsoluteTimeGetCurrent();
@@ -1311,12 +1314,14 @@ static int rb_perm_int(void) {
   _vpioCapCallbacks++;
   _vpioCapBytes += len;
   [self vpioStatsTick];
+  }
 }
 
 /// 渲染：从 ZEGO 拉远端（B 端）语音 PCM 填进 VPIO 输出总线，按数字增益放大并软限幅。
 /// 这份 PCM 同时就是 VPIO 内部 AEC 的参考信号。跑在实时线程。
 - (void)vpioHandleRender:(float *)pcm frames:(UInt32)frames {
   if (!_vpioOn || !pcm || frames == 0) return;
+  @autoreleasepool {  // 同采集侧：实时线程没有池，池外对象会漏
 
   // ---- v5.0.15 诊断：渲染回调节拍 / 帧长（实时线程，只做整数与浮点加减）----
   double cbNow = CFAbsoluteTimeGetCurrent();
@@ -1445,6 +1450,7 @@ static int rb_perm_int(void) {
     }
   }
   [self vpioStatsTick];
+  }
 }
 
 /// 每 3 秒打一行 VPIO 链路健康日志（从实时线程调用，仅做时间比较，开销可忽略）。
